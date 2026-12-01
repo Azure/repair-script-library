@@ -332,11 +332,12 @@ EOF
 }
 
 # Prints "blocks", "loads", or "unknown" for the command of an `install <module> <command>` modprobe rule.
-# /bin/false or /bin/true in place of loading stops the module from loading. "modprobe --ignore-install <module>"
-# as the first command is the usual wrapper that loads the module itself (optionally followed by more commands).
-# Anything else is an arbitrary command whose effect cannot be established offline.
+# /bin/false or /bin/true in place of loading stops the module from loading. modprobe itself, run as the first command
+# with --ignore-install and the module (optionally -q/-v, $CMDLINE_OPTS and module parameters after the name), is the
+# usual wrapper that loads the module. Any other form - another executable, an option such as --dry-run, extra module
+# names - is an arbitrary command whose effect cannot be established offline.
 classify_install() {
-    local module="$1" first word saw_modprobe=0 saw_ignore=0 saw_module=0
+    local module="$1" first word saw_module=0 saw_ignore=0
     first=$(printf '%s' "$2" | sed -E 's/[[:space:]]*(;|&&|\|\||\|).*$//')
     local -a words
     read -r -a words <<< "$first"
@@ -344,18 +345,24 @@ classify_install() {
     case "${1:-}" in
         /bin/false|/usr/bin/false|false|/bin/true|/usr/bin/true|true|:|exit) echo "blocks"; return ;;
     esac
+    [ "${1:-}" = "exec" ] && shift
+    case "${1:-}" in
+        modprobe|/sbin/modprobe|/usr/sbin/modprobe|/bin/modprobe|/usr/bin/modprobe) shift ;;
+        *) echo "unknown"; return ;;
+    esac
     for word in "$@"; do
         case "$word" in
-            modprobe|*/modprobe) saw_modprobe=1 ;;
             --ignore-install|-i) saw_ignore=1 ;;
-            *) [ "${word//-/_}" = "$module" ] && saw_module=1 ;;
+            -q|--quiet|-v|--verbose|"\$CMDLINE_OPTS"|"\${CMDLINE_OPTS}") ;;
+            -*) echo "unknown"; return ;;
+            *=*) [ "$saw_module" -eq 1 ] || { echo "unknown"; return; } ;;
+            *)
+                if [ "$saw_module" -eq 0 ] && [ "${word//-/_}" = "$module" ]; then saw_module=1
+                else echo "unknown"; return; fi
+                ;;
         esac
     done
-    if [ "$saw_modprobe" -eq 1 ] && [ "$saw_ignore" -eq 1 ] && [ "$saw_module" -eq 1 ]; then
-        echo "loads"
-    else
-        echo "unknown"
-    fi
+    if [ "$saw_ignore" -eq 1 ] && [ "$saw_module" -eq 1 ]; then echo "loads"; else echo "unknown"; fi
 }
 
 # --- Inventory -------------------------------------------------------------------------------------
@@ -582,7 +589,6 @@ if [ -n "$BOOT_SPEC" ]; then
     done
 fi
 
-BOOT_ARGS=""
 BOOT_ARGS_SOURCES=""
 BOOT_ENTRY_FOUND="false"
 BOOT_ARGS_UNRESOLVED=""
@@ -613,68 +619,202 @@ for env in grub2/grubenv grub/grubenv; do
     if [ -f "$file" ]; then GRUBENV="$file"; break; fi
 done
 
-# Prints the value GRUB gives variable $1 when it boots: grubenv first, then a "set" in the generated grub.cfg.
-# Returns 1 when the variable is not defined anywhere, which is different from defined and empty.
+# GRUB_VAR_AWK evaluates one variable (GV_NAME) through a generated grub.cfg in execution order without running it:
+# load_env applies grubenv (at the start when the file has no load_env), an unconditional "set" replaces the value, a
+# "set" guarded only by [ -z "${name}" ] applies when the value is still empty (the RHEL kernelopts fallback), and
+# "unset" clears it. A "set" under any other condition or inside a menuentry/function makes the value one of several
+# possibilities. Exit 0 prints the value, 1 means not defined, 3 prints every possible value (ambiguous).
+GRUB_VAR_AWK=$(cat <<'AWK'
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function value_of(s,   q, i, c, out) {
+    q = substr(s, 1, 1)
+    if (q == "\"" || q == "\047") {
+        out = ""
+        for (i = 2; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == q) return out
+            if (q == "\"" && c == "\\" && i < length(s)) { i++; c = substr(s, i, 1) }
+            out = out c
+        }
+        return out
+    }
+    sub(/[ \t].*$/, "", s)
+    return s
+}
+function possible(v) { amb = 1; alts = alts " " v }
+function statement(s,   w, n, i, listed, mine, all, v) {
+    s = trim(s)
+    if (s == "") return
+    if (s ~ /^then([ \t]|$)/) { s = trim(substr(s, 5)); if (s == "") return }
+    if (s ~ /^(menuentry|submenu|function)[ \t]/) { if (s ~ /\{[ \t]*$/) brace++; return }
+    if (s ~ /^\}/) { if (brace > 0) brace--; return }
+    if (s ~ /^if[ \t]/) {
+        depth++
+        guard[depth] = (trim(substr(s, 3)) ~ ("^\\[[ \t]+-z[ \t]+\"?\\$\\{?" name "\\}?\"?[ \t]+\\]$")) ? "z" : "other"
+        return
+    }
+    if (s ~ /^elif[ \t]/ || s ~ /^else([ \t]|$)/) { if (depth > 0) guard[depth] = "other"; return }
+    if (s ~ /^fi([ \t]|$)/) { if (depth > 0) depth--; return }
+    if (s ~ /^load_env([ \t]|$)/) {
+        n = split(s, w, /[ \t]+/); listed = 0; mine = 0
+        for (i = 2; i <= n; i++) {
+            if (w[i] == "-f" || w[i] == "--file") { i++; continue }
+            if (w[i] ~ /^-/) continue
+            listed = 1
+            if (w[i] == name) mine = 1
+        }
+        if ((listed && !mine) || brace > 0 || !envdef) return
+        def = 1; val = envval; amb = 0; alts = ""
+        return
+    }
+    if (s ~ ("^set[ \t]+" name "=")) {
+        v = value_of(substr(s, index(s, "=") + 1))
+        if (brace > 0) { possible(v); return }
+        if (depth == 0) { def = 1; val = v; amb = 0; alts = ""; return }
+        all = 1
+        for (i = 1; i <= depth; i++) if (guard[i] != "z") all = 0
+        if (all && !amb) { if (val == "") { def = 1; val = v }; return }
+        possible(v)
+        return
+    }
+    if (s ~ ("^unset[ \t]+" name "([ \t]|$)")) {
+        if (brace == 0 && depth == 0) { def = 0; val = ""; amb = 0; alts = "" } else possible("")
+    }
+}
+BEGIN {
+    name = ENVIRON["GV_NAME"]; envdef = ENVIRON["GV_ENVDEF"] + 0; envval = ENVIRON["GV_ENVVAL"]
+    if (!(ENVIRON["GV_HASLOAD"] + 0) && envdef) { def = 1; val = envval }
+}
+{
+    line = $0; cur = ""; q = ""
+    for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (q != "") {
+            if (c == q) q = ""
+            else if (q == "\"" && c == "\\" && i < length(line)) { cur = cur c; i++; c = substr(line, i, 1) }
+            cur = cur c
+            continue
+        }
+        if (c == "\"" || c == "\047") { q = c; cur = cur c; continue }
+        if (c == "#" && trim(cur) == "") break
+        if (c == ";") { statement(cur); cur = ""; continue }
+        cur = cur c
+    }
+    statement(cur)
+}
+END {
+    if (amb) { printf "%s%s", val, alts; exit 3 }
+    if (def) { printf "%s", val; exit 0 }
+    exit 1
+}
+AWK
+)
+
+# Prints the value GRUB gives variable $1 when it boots, evaluated through each generated grub.cfg in execution order
+# (see GRUB_VAR_AWK). Returns 0 with the value, 1 when it is not defined (different from defined and empty), 3 with
+# every possible value when it depends on a condition this check cannot evaluate or the grub.cfg files disagree, and
+# 2 when a grub.cfg cannot be evaluated.
 grub_variable() {
-    local name="$1" cfg
+    local name="$1" cfg env_def=0 env_val="" has_load out rc first="" first_rc=1 seen=0 differ=0 all=""
     if [ -n "$GRUBENV" ] && grep -q "^${name}=" "$GRUBENV" 2>/dev/null; then
-        sed -n "s/^${name}=//p" "$GRUBENV" 2>/dev/null | head -n1
-        return 0
+        env_def=1
+        env_val=$(sed -n "s/^${name}=//p" "$GRUBENV" 2>/dev/null | head -n1)
     fi
     while IFS= read -r cfg; do
         [ -n "$cfg" ] || continue
-        if grep -qE "^[[:space:]]*set[[:space:]]+${name}=" "$cfg" 2>/dev/null; then
-            sed -nE "s/^[[:space:]]*set[[:space:]]+${name}=[\"']?([^\"']*).*/\1/p" "$cfg" 2>/dev/null | tail -n1
-            return 0
-        fi
+        has_load=0
+        grep -qE '(^|[;[:space:]])load_env([[:space:]]|;|$)' "$cfg" 2>/dev/null && has_load=1
+        out=$(GV_NAME="$name" GV_ENVDEF="$env_def" GV_ENVVAL="$env_val" GV_HASLOAD="$has_load" awk "$GRUB_VAR_AWK" "$cfg" 2>/dev/null) && rc=0 || rc=$?
+        if [ "$seen" -eq 0 ]; then first="$out"; first_rc="$rc"; seen=1
+        elif [ "$out" != "$first" ] || [ "$rc" != "$first_rc" ]; then differ=1; fi
+        all="$all $out"
     done <<EOF
 $GRUB_CFG_FILES
 EOF
-    return 1
+    if [ "$seen" -eq 0 ]; then
+        [ "$env_def" -eq 1 ] || return 1
+        printf '%s' "$env_val"
+        return 0
+    fi
+    if [ "$differ" -eq 1 ]; then printf '%s' "$all"; return 3; fi
+    printf '%s' "$first"
+    return "$first_rc"
 }
 
-# Expands GRUB variable references ($kernelopts, ${extra}) in kernel arguments $2 from source $1 into RESOLVED_ARGS.
-# Generated grub.cfg linux lines and BLS options can both carry them. A reference that cannot be resolved is recorded in
-# BOOT_ARGS_UNRESOLVED, which makes the command line unknown rather than silently dropping what it may contain.
-resolve_boot_vars() {
-    local source="$1" var name value
-    RESOLVED_ARGS="$2"
-    # Longest names first, so $kernelopts is replaced before a shorter $kernel could match its prefix.
-    for var in $(printf '%s' "$RESOLVED_ARGS" | grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' | sort -ru || true); do
-        name="${var#\$}"; name="${name#\{}"; name="${name%\}}"
-        if value=$(grub_variable "$name"); then
-            RESOLVED_ARGS=${RESOLVED_ARGS//"$var"/$value}
-        else
-            BOOT_ARGS_UNRESOLVED="${BOOT_ARGS_UNRESOLVED}${source}:${var};"
-            RESOLVED_ARGS=${RESOLVED_ARGS//"$var"/}
-        fi
+declare -A GV_VALUE=() GV_STATUS=()
+# Cached grub_variable: sets LOOKUP_VALUE and returns grub_variable's status.
+grub_lookup() {
+    local name="$1" value rc
+    if [ -z "${GV_STATUS[$name]+set}" ]; then
+        value=$(grub_variable "$name") && rc=0 || rc=$?
+        GV_VALUE[$name]="$value"
+        GV_STATUS[$name]="$rc"
+    fi
+    LOOKUP_VALUE="${GV_VALUE[$name]}"
+    return "${GV_STATUS[$name]}"
+}
+
+# Expands GRUB variable references ($kernelopts, ${extra}) in $1 into EXPANDED. A value can introduce new references
+# (set extra_args="module_blacklist=${disabled}"), so expansion repeats; a reference still left after eight passes
+# (a cycle such as a='$a x') is unresolved. Mode $2: "definite" drops ambiguous values, "full" substitutes every
+# possible value. EXPAND_UNRESOLVED and EXPAND_AMBIGUOUS list the references as "$name;".
+expand_refs() {
+    local text="$1" mode="$2" pass var name refs rc
+    EXPAND_UNRESOLVED=""
+    EXPAND_AMBIGUOUS=""
+    for pass in 1 2 3 4 5 6 7 8; do
+        refs=$(printf '%s' "$text" | grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' | sort -ru || true)
+        [ -n "$refs" ] || break
+        # Longest names first, so $kernelopts is replaced before a shorter $kernel could match its prefix.
+        for var in $refs; do
+            name="${var#\$}"; name="${name#\{}"; name="${name%\}}"
+            if grub_lookup "$name"; then rc=0; else rc=$?; fi
+            case "$rc" in
+                0) text=${text//"$var"/"$LOOKUP_VALUE"} ;;
+                3)
+                    case "$EXPAND_AMBIGUOUS" in *"$var;"*) ;; *) EXPAND_AMBIGUOUS="${EXPAND_AMBIGUOUS}${var};" ;; esac
+                    if [ "$mode" = "full" ]; then text=${text//"$var"/"$LOOKUP_VALUE"}; else text=${text//"$var"/}; fi
+                    ;;
+                *)
+                    case "$EXPAND_UNRESOLVED" in *"$var;"*) ;; *) EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${var};" ;; esac
+                    text=${text//"$var"/}
+                    ;;
+            esac
+        done
+        : "$pass"
     done
+    for var in $(printf '%s' "$text" | grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' | sort -ru || true); do
+        case "$EXPAND_UNRESOLVED" in *"$var;"*) ;; *) EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${var};" ;; esac
+        text=${text//"$var"/}
+    done
+    EXPANDED="$text"
 }
 
-if [ "$BOOT_MOUNT_MODE" != "not-mounted" ] && [ -n "$NEWEST_KERNEL" ]; then
-    while IFS= read -r file; do
-        [ -n "$file" ] || continue
-        args=$(K="vmlinuz-$NEWEST_KERNEL" awk '$1 ~ /^linux(efi|16)?$/ && index($2, ENVIRON["K"]) { $1 = ""; $2 = ""; print }' "$file" 2>/dev/null || echo "")
-        if [ -n "$args" ]; then
-            guest="/boot${file#"$(guest_to_host /boot)"}"
-            resolve_boot_vars "$guest" "$args"
-            BOOT_ARGS="$BOOT_ARGS $RESOLVED_ARGS"
-            BOOT_ARGS_SOURCES="${BOOT_ARGS_SOURCES}${guest};"
-            BOOT_ENTRY_FOUND="true"
+# Boot entries for the newest kernel, kept separately: a recovery or custom entry must not decide the verdict for the
+# entry GRUB boots. ENTRY_ID is the BLS entry ID; ENTRY_FIRST is 1 for the first linux line of a grub.cfg (entry 0).
+ENTRY_SOURCE=()
+ENTRY_ARGS=()
+ENTRY_UNRESOLVED=()
+ENTRY_ID=()
+ENTRY_FIRST=()
+add_boot_entry() {   # $1=source $2=raw arguments $3=BLS id $4=first linux line of its grub.cfg (0|1)
+    local source="$1" definite unresolved ambiguous ref list=""
+    expand_refs "$2" definite
+    definite="$EXPANDED"; unresolved="$EXPAND_UNRESOLVED"; ambiguous="$EXPAND_AMBIGUOUS"
+    if [ -n "$ambiguous" ]; then
+        # A value that depends on a condition matters only if one of its possibilities changes what is blocked.
+        expand_refs "$2" full
+        if [ "$(cmdline_blocks "$EXPANDED" | sort -u)" != "$(cmdline_blocks "$definite" | sort -u)" ]; then
+            unresolved="${unresolved}${ambiguous}"
         fi
-    done <<EOF
-$GRUB_CFG_FILES
-EOF
-        while IFS=$'\t' read -r guest entry; do
-        [ -n "$entry" ] || continue
-        K="$NEWEST_KERNEL" awk '$1 == "linux" && index($2, ENVIRON["K"]) { found = 1 } END { exit !found }' "$entry" 2>/dev/null || continue
-        options=$(sed -n 's/^options[[:space:]]\{1,\}//p' "$entry" 2>/dev/null | head -n1 || echo "")
-        resolve_boot_vars "$guest" "$options"
-        BOOT_ARGS="$BOOT_ARGS $RESOLVED_ARGS"
-        BOOT_ARGS_SOURCES="${BOOT_ARGS_SOURCES}${guest};"
-        BOOT_ENTRY_FOUND="true"
-    done < <(guest_files /boot/loader/entries '*.conf')
-fi
+    fi
+    for ref in ${unresolved//;/ }; do list="${list}${source}:${ref};"; done
+    ENTRY_SOURCE+=("$source")
+    ENTRY_ARGS+=("$definite")
+    ENTRY_UNRESOLVED+=("$list")
+    ENTRY_ID+=("$3")
+    ENTRY_FIRST+=("$4")
+}
 
 # /etc/default/grub and /etc/default/grub.d/*.cfg are only inputs to grub-mkconfig. They take effect the next time it
 # runs (a kernel update does), so they are evaluated the way grub-mkconfig sources them - in order, later assignments
@@ -711,46 +851,77 @@ while IFS=$'\t' read -r guest defaults; do
 done < <(guest_files /etc/default/grub.d '*.cfg')
 PENDING_ARGS="${GRUB_SETTING[GRUB_CMDLINE_LINUX]} ${GRUB_SETTING[GRUB_CMDLINE_LINUX_DEFAULT]}"
 
+# Prints the words of kernel arguments $1 one per line, with syntactic quoting removed the way GRUB passes them to the
+# kernel: '...' is literal, "..." honours \" \\ and \$, a backslash outside quotes escapes the next character, and a
+# quote character inside the other kind of quotes is kept. Nothing is expanded or executed.
+grub_words() {
+    printf '%s' "$1" | awk 'BEGIN { RS = "\001" } {
+        n = length($0); tok = ""; has = 0; q = ""
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (q == "\047") { if (c == "\047") q = ""; else tok = tok c; continue }
+            if (q == "\"") {
+                if (c == "\\" && i < n && substr($0, i + 1, 1) ~ /["\\$]/) { i++; tok = tok substr($0, i, 1); continue }
+                if (c == "\"") q = ""; else tok = tok c
+                continue
+            }
+            if (c == "\047" || c == "\"") { q = c; has = 1; continue }
+            if (c == "\\" && i < n) { i++; tok = tok substr($0, i, 1); has = 1; continue }
+            if (c ~ /[ \t\n]/) { if (has) print tok; tok = ""; has = 0; continue }
+            tok = tok c; has = 1
+        }
+        if (has) print tok
+    }'
+}
+
 # Prints "<module> <token>" for each kernel argument in $1 that stops mana or hv_netvsc from loading.
 # module_blacklist= is matched by the kernel against the exact module name; modprobe.blacklist= is read by modprobe,
-# which treats hyphens and underscores alike. Globbing is off so an argument such as * cannot expand.
+# which treats hyphens and underscores alike.
 cmdline_blocks() {
     local token list normalize module
-    set -f
-    for token in $1; do
-        token="${token//\"/}"
+    local -a modules
+    while IFS= read -r token; do
         case "$token" in
             module_blacklist=*) list="${token#module_blacklist=}"; normalize=0 ;;
             modprobe.blacklist=*) list="${token#modprobe.blacklist=}"; normalize=1 ;;
             *) continue ;;
         esac
-        for module in ${list//,/ }; do
+        IFS=',' read -r -a modules <<< "$list"
+        for module in "${modules[@]}"; do
             [ "$normalize" -eq 1 ] && module="${module//-/_}"
             case "$module" in mana|hv_netvsc) printf '%s %s\n' "$module" "$token" ;; esac
         done
-    done
-    set +f
+    done < <(grub_words "$1")
 }
 
-while read -r module token; do
-    [ -n "$module" ] && note_rule "$module" blocks "kernel command line: $token"
-done < <(cmdline_blocks "$BOOT_ARGS")
+if [ "$BOOT_MOUNT_MODE" != "not-mounted" ] && [ -n "$NEWEST_KERNEL" ]; then
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        guest="/boot${file#"$(guest_to_host /boot)"}"
+        while IFS=$'\t' read -r index args; do
+            [ -n "$index" ] || continue
+            first=0; [ "$index" = "1" ] && first=1
+            add_boot_entry "$guest" "$args" "" "$first"
+        done < <(K="vmlinuz-$NEWEST_KERNEL" awk '$1 ~ /^linux(efi|16)?$/ { n++; if (index($2, ENVIRON["K"])) { $1 = ""; $2 = ""; print n "\t" $0 } }' "$file" 2>/dev/null || true)
+    done <<EOF
+$GRUB_CFG_FILES
+EOF
+    while IFS=$'\t' read -r guest entry; do
+        [ -n "$entry" ] || continue
+        K="$NEWEST_KERNEL" awk '$1 == "linux" && index($2, ENVIRON["K"]) { found = 1 } END { exit !found }' "$entry" 2>/dev/null || continue
+        options=$(sed -n 's/^options[[:space:]]\{1,\}//p' "$entry" 2>/dev/null | head -n1 || echo "")
+        id=$(basename "$guest"); id="${id%.conf}"
+        add_boot_entry "$guest" "$options" "$id" 0
+    done < <(guest_files /boot/loader/entries '*.conf')
+fi
+if [ "${#ENTRY_ARGS[@]}" -gt 0 ]; then BOOT_ENTRY_FOUND="true"; fi
+
 PENDING_BLOCKS=""
 while read -r module token; do
     [ -n "$module" ] || continue
     PENDING_BLOCKS="${PENDING_BLOCKS}${module};"
     RULE_EVIDENCE="${RULE_EVIDENCE}pending at next grub-mkconfig: $token;"
 done < <(cmdline_blocks "$PENDING_ARGS")
-
-BOOT_ARGS_STATUS="unknown"
-if [ "$BOOT_ENTRY_FOUND" = "true" ] && [ -z "$BOOT_ARGS_UNRESOLVED" ]; then
-    BOOT_ARGS_STATUS="established"
-fi
-if [ "$BOOT_ENTRY_FOUND" != "true" ]; then
-    Log-Warning "No boot entry for kernel ${NEWEST_KERNEL:-none} was found, so the effective kernel command line could not be checked."
-elif [ -n "$BOOT_ARGS_UNRESOLVED" ]; then
-    Log-Warning "Boot entry variables could not be resolved (${BOOT_ARGS_UNRESOLVED}), so the effective kernel command line could not be checked."
-fi
 
 # --- Boot default ----------------------------------------------------------------------------------
 # The verdict describes the newest installed kernel, which is GRUB's first menu entry. The entry GRUB actually boots
@@ -780,8 +951,10 @@ expand_grub_target() {
     local value="$1" var name resolved
     for var in $(printf '%s' "$value" | grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' | sort -ru || true); do
         name="${var#\$}"; name="${name#\{}"; name="${name%\}}"
-        resolved=$(grub_variable "$name" 2>/dev/null || echo "")
-        value=${value//"$var"/$resolved}
+        if grub_lookup "$name"; then resolved="$LOOKUP_VALUE"
+        elif [ "$?" -eq 3 ]; then resolved="<ambiguous>"    # matches no kernel, so the default is unknown
+        else resolved=""; fi
+        value=${value//"$var"/"$resolved"}
     done
     printf '%s' "$value"
 }
@@ -838,6 +1011,66 @@ if [ -n "$PENDING_BOOT_DEFAULT" ] && [ "$PENDING_BOOT_DEFAULT" != "saved" ]; the
         Log-Warning "GRUB_DEFAULT=$PENDING_BOOT_DEFAULT in the grub defaults takes effect at the next grub-mkconfig and would select a different entry ($pending_status) than the current one."
     fi
 fi
+# --- Effective kernel command line -------------------------------------------------------------------
+# The entry GRUB boots for the newest kernel: the only one, the BLS entry the default names, or the first linux line of
+# grub.cfg when the default is entry 0. Otherwise every entry for the kernel is considered: arguments that block a
+# driver in all of them are established, and entries that disagree make the command line unknown.
+SELECTED_ENTRIES=()
+entry_count=${#ENTRY_ARGS[@]}
+if [ "$entry_count" -eq 1 ]; then
+    SELECTED_ENTRIES=(0)
+elif [ "$entry_count" -gt 1 ]; then
+    for i in "${!ENTRY_ARGS[@]}"; do
+        if [ -n "${ENTRY_ID[$i]}" ] && [ "${ENTRY_ID[$i]}" = "$BOOT_DEFAULT_TARGET" ]; then SELECTED_ENTRIES=("$i"); break; fi
+    done
+    if [ "${#SELECTED_ENTRIES[@]}" -eq 0 ] && [ -n "$BOOT_DEFAULT_SOURCE" ]; then
+        case "$BOOT_DEFAULT_TARGET" in
+            ''|0)
+                for i in "${!ENTRY_ARGS[@]}"; do
+                    if [ "${ENTRY_FIRST[$i]}" = "1" ]; then SELECTED_ENTRIES=("$i"); break; fi
+                done
+                ;;
+        esac
+    fi
+    if [ "${#SELECTED_ENTRIES[@]}" -eq 0 ]; then SELECTED_ENTRIES=("${!ENTRY_ARGS[@]}"); fi
+fi
+BOOT_ENTRY_STATUS="none"
+COMMON_BLOCKS=""
+if [ "${#SELECTED_ENTRIES[@]}" -gt 0 ]; then
+    BOOT_ENTRY_STATUS="selected"
+    if [ "${#SELECTED_ENTRIES[@]}" -gt 1 ]; then BOOT_ENTRY_STATUS="all-agree"; fi
+    first_blocks=""
+    for n in "${!SELECTED_ENTRIES[@]}"; do
+        i="${SELECTED_ENTRIES[$n]}"
+        case "$BOOT_ARGS_SOURCES" in *"${ENTRY_SOURCE[$i]};"*) ;; *) BOOT_ARGS_SOURCES="${BOOT_ARGS_SOURCES}${ENTRY_SOURCE[$i]};" ;; esac
+        BOOT_ARGS_UNRESOLVED="${BOOT_ARGS_UNRESOLVED}${ENTRY_UNRESOLVED[$i]}"
+        blocks=$(cmdline_blocks "${ENTRY_ARGS[$i]}" | sort -u)
+        if [ "$n" -eq 0 ]; then
+            first_blocks="$blocks"; COMMON_BLOCKS="$blocks"
+        else
+            if [ "$blocks" != "$first_blocks" ]; then BOOT_ENTRY_STATUS="disagree"; fi
+            COMMON_BLOCKS=$(comm -12 <(printf '%s\n' "$COMMON_BLOCKS") <(printf '%s\n' "$blocks") || true)
+        fi
+    done
+fi
+while read -r module token; do
+    [ -n "$module" ] && note_rule "$module" blocks "kernel command line: $token"
+done <<EOF
+$COMMON_BLOCKS
+EOF
+
+BOOT_ARGS_STATUS="unknown"
+if [ "$BOOT_ENTRY_FOUND" = "true" ] && [ -z "$BOOT_ARGS_UNRESOLVED" ] && [ "$BOOT_ENTRY_STATUS" != "disagree" ]; then
+    BOOT_ARGS_STATUS="established"
+fi
+if [ "$BOOT_ENTRY_FOUND" != "true" ]; then
+    Log-Warning "No boot entry for kernel ${NEWEST_KERNEL:-none} was found, so the effective kernel command line could not be checked."
+elif [ -n "$BOOT_ARGS_UNRESOLVED" ]; then
+    Log-Warning "Boot entry variables could not be resolved (${BOOT_ARGS_UNRESOLVED}), so the effective kernel command line could not be checked."
+elif [ "$BOOT_ENTRY_STATUS" = "disagree" ]; then
+    Log-Warning "Boot entries for kernel $NEWEST_KERNEL ($BOOT_ARGS_SOURCES) disable different drivers and the entry GRUB boots could not be established, so the effective kernel command line is unknown."
+fi
+
 MANA_DISABLED="false"
 NETVSC_DISABLED="false"
 [ "$MANA_RULE" = "disabled" ] && MANA_DISABLED="true"
@@ -909,15 +1142,13 @@ Log-Info "Informational: newest initramfs contains mana: $INITRAMFS_HAS_MANA (me
 PROBLEMS=""
 UNKNOWNS=""
 case "$NEWEST_NETVSC" in missing) PROBLEMS="${PROBLEMS}synthetic-driver-missing;" ;; esac
-if [ "$NEWEST_NETVSC" != "present-builtin" ]; then
-    [ "$NETVSC_RULE" = "disabled" ] && PROBLEMS="${PROBLEMS}synthetic-driver-disabled;"
-    [ "$NETVSC_RULE" = "unknown" ] && UNKNOWNS="${UNKNOWNS}hv-netvsc-rule-effect-unknown;"
-fi
+# A rule only disables a driver that is a loadable module. When the driver type is unknown it may be built in, so the
+# rule cannot make it NOT_READY; the driver itself is already reported unknown.
+if [ "$NEWEST_NETVSC" = "present-module" ] && [ "$NETVSC_RULE" = "disabled" ]; then PROBLEMS="${PROBLEMS}synthetic-driver-disabled;"; fi
+if [ "$NEWEST_NETVSC" != "present-builtin" ] && [ "$NETVSC_RULE" = "unknown" ]; then UNKNOWNS="${UNKNOWNS}hv-netvsc-rule-effect-unknown;"; fi
 case "$NEWEST_MANA" in missing) PROBLEMS="${PROBLEMS}mana-driver-missing;" ;; esac
-if [ "$NEWEST_MANA" != "present-builtin" ]; then
-    [ "$MANA_RULE" = "disabled" ] && PROBLEMS="${PROBLEMS}mana-driver-disabled;"
-    [ "$MANA_RULE" = "unknown" ] && UNKNOWNS="${UNKNOWNS}mana-rule-effect-unknown;"
-fi
+if [ "$NEWEST_MANA" = "present-module" ] && [ "$MANA_RULE" = "disabled" ]; then PROBLEMS="${PROBLEMS}mana-driver-disabled;"; fi
+if [ "$NEWEST_MANA" != "present-builtin" ] && [ "$MANA_RULE" = "unknown" ]; then UNKNOWNS="${UNKNOWNS}mana-rule-effect-unknown;"; fi
 [ "$NEWEST_MANA" = "unknown" ] && UNKNOWNS="${UNKNOWNS}mana-driver-unknown;"
 [ "$NEWEST_NETVSC" = "unknown" ] && UNKNOWNS="${UNKNOWNS}hv-netvsc-driver-unknown;"
 [ "$BOOT_ARGS_STATUS" = "unknown" ] && UNKNOWNS="${UNKNOWNS}kernel-command-line-unknown;"
@@ -954,7 +1185,7 @@ $PINNED_FILES
 EOF
 
 cat > "$EVIDENCE_DIR/evidence.json" <<EOF
-{"schemaVersion":"1.0","scenario":"mana-readiness","producedBy":"linux-detect-mana-readiness","producedAtUtc":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","verdict":"$VERDICT","problems":"$PROBLEMS","riskIndicators":"$RISK_INDICATORS","unknowns":"$UNKNOWNS","os":{"family":"linux","distro":"$(json_escape "$DISTRO_ID")","version":"$(json_escape "$DISTRO_VER")"},"guest":{"osPartition":"$(json_escape "$OS_PARTITION")","mountMode":"$MOUNT_MODE","newestKernel":"$(json_escape "$NEWEST_KERNEL")","newestKernelMana":"$NEWEST_MANA","newestKernelHvNetvsc":"$NEWEST_NETVSC","anyKernelHasMana":$ANY_KERNEL_MANA,"kernels":[${KERNELS_JSON}],"manaDisabledByRule":$MANA_DISABLED,"hvNetvscDisabledByRule":$NETVSC_DISABLED,"manaRule":"$MANA_RULE","hvNetvscRule":"$NETVSC_RULE","ruleEvidence":"$(json_escape "$RULE_EVIDENCE")","kernelCommandLine":"$BOOT_ARGS_STATUS","kernelCommandLineSources":"$(json_escape "$BOOT_ARGS_SOURCES")","bootDefaultKernel":"$(json_escape "$BOOT_DEFAULT_KERNEL")","bootMountMode":"$BOOT_MOUNT_MODE","kernelCommandLineUnresolved":"$(json_escape "$BOOT_ARGS_UNRESOLVED")","pendingBootConfigSources":"$(json_escape "$GRUB_DEFAULT_SOURCES")","bootDefaultStatus":"$BOOT_DEFAULT_STATUS","bootDefaultSource":"$(json_escape "$BOOT_DEFAULT_SOURCE")","pendingBootDefault":"$(json_escape "$PENDING_BOOT_DEFAULT")","vfPinnedConfigFiles":[${PINNED_JSON}],"initramfsHasMana":"$INITRAMFS_HAS_MANA","initramfsCheckMethod":"$INITRAMFS_METHOD"},"evidencePath":"$(json_escape "$EVIDENCE_DIR")"}
+{"schemaVersion":"1.0","scenario":"mana-readiness","producedBy":"linux-detect-mana-readiness","producedAtUtc":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","verdict":"$VERDICT","problems":"$PROBLEMS","riskIndicators":"$RISK_INDICATORS","unknowns":"$UNKNOWNS","os":{"family":"linux","distro":"$(json_escape "$DISTRO_ID")","version":"$(json_escape "$DISTRO_VER")"},"guest":{"osPartition":"$(json_escape "$OS_PARTITION")","mountMode":"$MOUNT_MODE","newestKernel":"$(json_escape "$NEWEST_KERNEL")","newestKernelMana":"$NEWEST_MANA","newestKernelHvNetvsc":"$NEWEST_NETVSC","anyKernelHasMana":$ANY_KERNEL_MANA,"kernels":[${KERNELS_JSON}],"manaDisabledByRule":$MANA_DISABLED,"hvNetvscDisabledByRule":$NETVSC_DISABLED,"manaRule":"$MANA_RULE","hvNetvscRule":"$NETVSC_RULE","ruleEvidence":"$(json_escape "$RULE_EVIDENCE")","kernelCommandLine":"$BOOT_ARGS_STATUS","kernelCommandLineSources":"$(json_escape "$BOOT_ARGS_SOURCES")","bootDefaultKernel":"$(json_escape "$BOOT_DEFAULT_KERNEL")","bootMountMode":"$BOOT_MOUNT_MODE","kernelCommandLineUnresolved":"$(json_escape "$BOOT_ARGS_UNRESOLVED")","kernelCommandLineEntries":"$BOOT_ENTRY_STATUS","pendingBootConfigSources":"$(json_escape "$GRUB_DEFAULT_SOURCES")","bootDefaultStatus":"$BOOT_DEFAULT_STATUS","bootDefaultSource":"$(json_escape "$BOOT_DEFAULT_SOURCE")","pendingBootDefault":"$(json_escape "$PENDING_BOOT_DEFAULT")","vfPinnedConfigFiles":[${PINNED_JSON}],"initramfsHasMana":"$INITRAMFS_HAS_MANA","initramfsCheckMethod":"$INITRAMFS_METHOD"},"evidencePath":"$(json_escape "$EVIDENCE_DIR")"}
 EOF
 
 Log-Output "[MANA-EVIDENCE-JSON]$(cat "$EVIDENCE_DIR/evidence.json")"

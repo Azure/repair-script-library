@@ -538,6 +538,110 @@ ln -s /opt/net/vf.yaml "$R/etc/netplan/60-guest-link.yaml"
 run_case netplan-absolute-symlink "$L" '"verdict":"READY"' '"vfPinnedConfigFiles":["/etc/netplan/60-guest-link.yaml"]'
 rm -f "$HOST_NETPLAN"
 
+# modprobe install rules: only modprobe itself with --ignore-install and the module loads it; any other form is unknown.
+L=$(new_image install-echo ext4); R="$WORK/install-echo.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+echo 'install mana /bin/echo /sbin/modprobe --ignore-install mana' > "$R/etc/modprobe.d/x.conf"
+run_case install-echo "$L" '"verdict":"UNKNOWN"' '"manaRule":"unknown"'
+
+L=$(new_image install-dry-run ext4); R="$WORK/install-dry-run.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+echo 'install mana /sbin/modprobe --ignore-install --dry-run mana' > "$R/etc/modprobe.d/x.conf"
+run_case install-dry-run "$L" '"verdict":"UNKNOWN"' '"manaRule":"unknown"'
+
+L=$(new_image install-cmdline-opts ext4); R="$WORK/install-cmdline-opts.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+echo 'install mana /sbin/modprobe --ignore-install mana $CMDLINE_OPTS' > "$R/etc/modprobe.d/x.conf"
+run_case install-cmdline-opts "$L" '"verdict":"READY"' '"manaRule":"none"'
+
+# Prepends lines $2.. to the generated grub.cfg in $1.
+grub_prepend() {
+    local cfg="$1/boot/grub/grub.cfg"; shift
+    { printf '%s\n' "$@"; cat "$cfg"; } > "$cfg.new" && mv "$cfg.new" "$cfg"
+}
+
+# A grub.cfg "set" after load_env replaces the grubenv value.
+L=$(new_image grubenv-then-set ext4); R="$WORK/grubenv-then-set.mnt"
+GRUB_EXTRA='$extra_args' kernel "$R" 6.8.0-1073-azure module module yes
+printf 'extra_args=\n' > "$R/boot/grub/grubenv"
+grub_prepend "$R" 'load_env' 'set extra_args="module_blacklist=mana"'
+run_case grubenv-then-set "$L" '"verdict":"NOT_READY"' 'mana-driver-disabled;' '"kernelCommandLine":"established"'
+
+# RHEL: a conditional load_env, then a kernelopts fallback guarded by [ -z ]; grubenv's value is the one that boots.
+L=$(new_image rhel-kernelopts-fallback ext4); R="$WORK/rhel-kernelopts-fallback.mnt"
+GRUB_EXTRA='$kernelopts' kernel "$R" 6.8.0-1073-azure module module yes
+printf 'kernelopts=root=UUID=0000 ro module_blacklist=hv_netvsc\n' > "$R/boot/grub/grubenv"
+grub_prepend "$R" 'if [ -f ${config_directory}/grubenv ]; then' '  load_env -f ${config_directory}/grubenv' \
+    'elif [ -s $prefix/grubenv ]; then' '  load_env' 'fi' 'if [ -z "${kernelopts}" ]; then' '  set kernelopts="root=UUID=0000 ro"' 'fi'
+run_case rhel-kernelopts-fallback "$L" '"verdict":"NOT_READY"' 'synthetic-driver-disabled;' '"kernelCommandLine":"established"'
+
+# A value set under a condition this check cannot evaluate is unknown only when it could block a driver.
+L=$(new_image conditional-set-blocks ext4); R="$WORK/conditional-set-blocks.mnt"
+GRUB_EXTRA='$extra_args' kernel "$R" 6.8.0-1073-azure module module yes
+grub_prepend "$R" 'if [ "${feature}" = 1 ]; then set extra_args="module_blacklist=mana"; fi'
+run_case conditional-set-blocks "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' '"kernelCommandLineUnresolved":"/boot/grub/grub.cfg:$extra_args;"'
+
+L=$(new_image conditional-set-benign ext4); R="$WORK/conditional-set-benign.mnt"
+GRUB_EXTRA='$vt_handoff' kernel "$R" 6.8.0-1073-azure module module yes
+grub_prepend "$R" 'if [ "${linux_gfx_mode}" != "text" ]; then' '  set vt_handoff=vt.handoff=7' 'else' '  set vt_handoff=' 'fi'
+run_case conditional-set-benign "$L" '"verdict":"READY"' '"kernelCommandLine":"established"'
+
+# A value can introduce new references, from grub.cfg or grubenv; they are expanded too.
+L=$(new_image nested-reference ext4); R="$WORK/nested-reference.mnt"
+GRUB_EXTRA='$extra_args' kernel "$R" 6.8.0-1073-azure module module yes
+grub_prepend "$R" 'set disabled=mana' 'set extra_args="module_blacklist=${disabled}"'
+run_case nested-reference "$L" '"verdict":"NOT_READY"' 'mana-driver-disabled;' '"kernelCommandLine":"established"'
+
+L=$(new_image introduced-reference ext4); R="$WORK/introduced-reference.mnt"
+GRUB_EXTRA='$kernelopts' kernel "$R" 6.8.0-1073-azure module module yes
+printf 'policy=module_blacklist=mana\n' > "$R/boot/grub/grubenv"
+grub_prepend "$R" 'set kernelopts="$policy"'
+run_case introduced-reference "$L" '"verdict":"NOT_READY"' 'mana-driver-disabled;'
+
+# A reference cycle cannot be resolved: unknown, never established.
+L=$(new_image reference-cycle ext4); R="$WORK/reference-cycle.mnt"
+GRUB_EXTRA='$a' kernel "$R" 6.8.0-1073-azure module module yes
+grub_prepend "$R" "set a='\$a console=ttyS0'"
+run_case reference-cycle "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' '"kernelCommandLineUnresolved":"/boot/grub/grub.cfg:$a;"'
+
+# GRUB removes syntactic quotes and keeps literal ones.
+L=$(new_image single-quoted-arg ext4); R="$WORK/single-quoted-arg.mnt"
+GRUB_EXTRA="modprobe.blacklist='hv_netvsc'" kernel "$R" 6.8.0-1073-azure module module yes
+run_case single-quoted-arg "$L" '"verdict":"NOT_READY"' '"problems":"synthetic-driver-disabled;"'
+
+L=$(new_image literal-quote-arg ext4); R="$WORK/literal-quote-arg.mnt"
+GRUB_EXTRA="module_blacklist=\"'mana'\"" kernel "$R" 6.8.0-1073-azure module module yes
+run_case literal-quote-arg "$L" '"verdict":"READY"' '"manaDisabledByRule":false'
+
+# Only the entry GRUB boots counts: a recovery entry's blacklist does not decide the default (first) entry.
+L=$(new_image recovery-entry ext4); R="$WORK/recovery-entry.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+printf '\tlinux\t/boot/vmlinuz-6.8.0-1073-azure root=UUID=0000 ro single module_blacklist=mana\n' >> "$R/boot/grub/grub.cfg"
+run_case recovery-entry "$L" '"verdict":"READY"' '"kernelCommandLineEntries":"selected"'
+
+# BLS entries for the same kernel that disagree: the one saved_entry names decides; otherwise unknown.
+for variant in selected disagree; do
+    L=$(new_image "bls-entries-$variant" ext4); R="$WORK/bls-entries-$variant.mnt"
+    kernel "$R" 6.8.0-1073-azure module module yes
+    mkdir -p "$R/boot/loader/entries"
+    printf 'title A\nlinux /vmlinuz-6.8.0-1073-azure\noptions root=UUID=0000 ro\n' > "$R/boot/loader/entries/aaa-6.8.0-1073-azure.conf"
+    printf 'title B\nlinux /vmlinuz-6.8.0-1073-azure\noptions root=UUID=0000 ro module_blacklist=mana\n' > "$R/boot/loader/entries/bbb-6.8.0-1073-azure.conf"
+    printf 'set default="${saved_entry}"\n' > "$R/boot/grub/grub.cfg"
+    if [ "$variant" = selected ]; then saved=aaa-6.8.0-1073-azure; else saved=ffff-6.8.0-1073-azure; fi
+    printf 'saved_entry=%s\n' "$saved" > "$R/boot/grub/grubenv"
+    if [ "$variant" = selected ]; then
+        run_case bls-entries-selected "$L" '"verdict":"READY"' '"kernelCommandLineEntries":"selected"' '"kernelCommandLineSources":"/boot/loader/entries/aaa-6.8.0-1073-azure.conf;"'
+    else
+        run_case bls-entries-disagree "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' '"kernelCommandLineEntries":"disagree"'
+    fi
+done
+
+# Without modules.builtin a driver whose module is not found may be built in: a blacklist cannot make it NOT_READY.
+L=$(new_image builtin-unknown-blacklisted ext4); R="$WORK/builtin-unknown-blacklisted.mnt"
+kernel "$R" 6.8.0-1073-azure none module no
+echo 'blacklist mana' > "$R/etc/modprobe.d/x.conf"
+run_case builtin-unknown-blacklisted "$L" '"verdict":"UNKNOWN"' '"problems":""' '"newestKernelMana":"unknown"'
+
 rm -rf "$WORK"
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
