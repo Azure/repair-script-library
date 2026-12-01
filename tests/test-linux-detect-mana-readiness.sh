@@ -57,9 +57,12 @@ kernel() {      # $1=root $2=kernel version $3=mana: module|builtin|none $4=netv
         module)  : > "$dir/kernel/drivers/net/hyperv/hv_netvsc.ko.zst" ;;
         builtin) echo 'kernel/drivers/net/hyperv/hv_netvsc.ko' >> "$dir/modules.builtin" ;;
     esac
-    # The generated grub.cfg entry that boots this kernel, as update-grub writes it.
-    mkdir -p "$root/boot/grub"
-    printf '\tlinux\t/boot/vmlinuz-%s root=UUID=0000 ro console=ttyS0 %s\n' "$2" "${GRUB_EXTRA:-}" >> "$root/boot/grub/grub.cfg"
+    # The generated grub.cfg entry that boots this kernel, as update-grub writes it: linux lines newest kernel first.
+    local cfg="$root/boot/grub/grub.cfg"
+    mkdir -p "$root/boot/grub"; touch "$cfg"
+    printf '\tlinux\t/boot/vmlinuz-%s root=UUID=0000 ro console=ttyS0 %s\n' "$2" "${GRUB_EXTRA:-}" >> "$cfg"
+    { grep -v '^[[:space:]]*linux[[:space:]]' "$cfg" || true
+      grep '^[[:space:]]*linux[[:space:]]' "$cfg" | awk '{ n = split($2, p, "vmlinuz-"); print p[n] "\t" $0 }' | sort -t "$(printf '\t')" -k1,1 -V -r | cut -f2-; } > "$cfg.new" && mv "$cfg.new" "$cfg"
 }
 
 run_case() {    # $1=name $2=loop $3..=jq-free expectations as key=value substrings of the evidence JSON
@@ -538,11 +541,12 @@ ln -s /opt/net/vf.yaml "$R/etc/netplan/60-guest-link.yaml"
 run_case netplan-absolute-symlink "$L" '"verdict":"READY"' '"vfPinnedConfigFiles":["/etc/netplan/60-guest-link.yaml"]'
 rm -f "$HOST_NETPLAN"
 
-# modprobe install rules: only modprobe itself with --ignore-install and the module loads it; any other form is unknown.
+# modprobe install rules: only modprobe itself with --ignore-install and the module loads it. echo never loads it, so
+# that rule blocks; an option such as --dry-run is unknown.
 L=$(new_image install-echo ext4); R="$WORK/install-echo.mnt"
 kernel "$R" 6.8.0-1073-azure module module yes
 echo 'install mana /bin/echo /sbin/modprobe --ignore-install mana' > "$R/etc/modprobe.d/x.conf"
-run_case install-echo "$L" '"verdict":"UNKNOWN"' '"manaRule":"unknown"'
+run_case install-echo "$L" '"verdict":"NOT_READY"' '"manaRule":"disabled"'
 
 L=$(new_image install-dry-run ext4); R="$WORK/install-dry-run.mnt"
 kernel "$R" 6.8.0-1073-azure module module yes
@@ -641,6 +645,44 @@ L=$(new_image builtin-unknown-blacklisted ext4); R="$WORK/builtin-unknown-blackl
 kernel "$R" 6.8.0-1073-azure none module no
 echo 'blacklist mana' > "$R/etc/modprobe.d/x.conf"
 run_case builtin-unknown-blacklisted "$L" '"verdict":"UNKNOWN"' '"problems":""' '"newestKernelMana":"unknown"'
+
+# Compound install rules are run symbolically: a command before the loader that succeeds does not stop it, and a
+# command after it that could remove the driver makes the rule unknown.
+L=$(new_image install-true-then-load ext4); R="$WORK/install-true-then-load.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+echo 'install mana true && /sbin/modprobe --ignore-install mana' > "$R/etc/modprobe.d/x.conf"
+run_case install-true-then-load "$L" '"verdict":"READY"' '"manaRule":"none"'
+
+L=$(new_image install-load-then-remove ext4); R="$WORK/install-load-then-remove.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+echo 'install mana /sbin/modprobe --ignore-install mana && /sbin/modprobe -r mana' > "$R/etc/modprobe.d/x.conf"
+run_case install-load-then-remove "$L" '"verdict":"UNKNOWN"' '"manaRule":"unknown"'
+
+L=$(new_image install-false-or-load ext4); R="$WORK/install-false-or-load.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+echo 'install mana /bin/false || /sbin/modprobe --ignore-install mana' > "$R/etc/modprobe.d/x.conf"
+run_case install-false-or-load "$L" '"verdict":"READY"' '"manaRule":"none"'
+
+# GRUB expands a "set" value when the statement runs: changing the referenced variable later does not change it.
+L=$(new_image assignment-time-expansion ext4); R="$WORK/assignment-time-expansion.mnt"
+GRUB_EXTRA='$extra_args' kernel "$R" 6.8.0-1073-azure module module yes
+grub_prepend "$R" 'set disabled=mana' 'set extra_args="module_blacklist=${disabled}"' 'set disabled=floppy'
+run_case assignment-time-expansion "$L" '"verdict":"NOT_READY"' 'mana-driver-disabled;' '"kernelCommandLine":"established"'
+
+# A conditional value embedded in an argument is checked in place: module_blacklist=$disabled may disable MANA.
+L=$(new_image embedded-conditional ext4); R="$WORK/embedded-conditional.mnt"
+GRUB_EXTRA='module_blacklist=$disabled' kernel "$R" 6.8.0-1073-azure module module yes
+grub_prepend "$R" 'if [ "${feature}" = 1 ]; then set disabled=mana; fi'
+run_case embedded-conditional "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' '"kernelCommandLineUnresolved":"/boot/grub/grub.cfg:$disabled;"'
+
+# Entry 0 is the first menu entry, which is not necessarily the newest kernel.
+L=$(new_image first-entry-older ext4); R="$WORK/first-entry-older.mnt"
+kernel "$R" 6.8.0-1073-azure module module yes
+mkdir -p "$R/lib/modules/5.4.0-1109-azure/kernel/drivers/net/hyperv"
+: > "$R/lib/modules/5.4.0-1109-azure/kernel/drivers/net/hyperv/hv_netvsc.ko.zst"
+: > "$R/lib/modules/5.4.0-1109-azure/modules.builtin"
+grub_prepend "$R" 'set default="0"' 'menuentry "Ubuntu" {' '	linux	/boot/vmlinuz-5.4.0-1109-azure root=UUID=0000 ro' '}'
+run_case first-entry-older "$L" '"verdict":"UNKNOWN"' 'boot-default-kernel-not-newest;' '"bootDefaultKernel":"5.4.0-1109-azure"'
 
 rm -rf "$WORK"
 echo "RESULT: $pass passed, $fail failed"

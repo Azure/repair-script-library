@@ -331,22 +331,19 @@ EOF
     fi
 }
 
-# Prints "blocks", "loads", or "unknown" for the command of an `install <module> <command>` modprobe rule.
-# /bin/false or /bin/true in place of loading stops the module from loading. modprobe itself, run as the first command
-# with --ignore-install and the module (optionally -q/-v, $CMDLINE_OPTS and module parameters after the name), is the
-# usual wrapper that loads the module. Any other form - another executable, an option such as --dry-run, extra module
-# names - is an arbitrary command whose effect cannot be established offline.
-classify_install() {
-    local module="$1" first word saw_module=0 saw_ignore=0
-    first=$(printf '%s' "$2" | sed -E 's/[[:space:]]*(;|&&|\|\||\|).*$//')
+# Classifies one simple command of an install rule: "loads" for modprobe itself with --ignore-install and the module
+# (optionally -q/-v, $CMDLINE_OPTS and module parameters after the name), "ok" or "fail" for a command known to only
+# succeed or fail (true, :, echo, printf, logger / false, exit), and "unknown" for anything else.
+classify_install_command() {
+    local module="$1" word saw_module=0 saw_ignore=0
     local -a words
-    read -r -a words <<< "$first"
+    read -r -a words <<< "$2"
     set -- "${words[@]}"
-    case "${1:-}" in
-        /bin/false|/usr/bin/false|false|/bin/true|/usr/bin/true|true|:|exit) echo "blocks"; return ;;
-    esac
     [ "${1:-}" = "exec" ] && shift
     case "${1:-}" in
+        /bin/false|/usr/bin/false|false|exit) echo "fail"; return ;;
+        /bin/true|/usr/bin/true|true|:|echo|/bin/echo|/usr/bin/echo|printf|/usr/bin/printf|logger|/usr/bin/logger|/bin/logger)
+            echo "ok"; return ;;
         modprobe|/sbin/modprobe|/usr/sbin/modprobe|/bin/modprobe|/usr/bin/modprobe) shift ;;
         *) echo "unknown"; return ;;
     esac
@@ -363,6 +360,34 @@ classify_install() {
         esac
     done
     if [ "$saw_ignore" -eq 1 ] && [ "$saw_module" -eq 1 ]; then echo "loads"; else echo "unknown"; fi
+}
+
+# Prints "blocks", "loads", or "unknown" for the command of an `install <module> <command>` modprobe rule. The command
+# is split at ;, &&, || and | and run symbolically: a simple command is classified by classify_install_command, && and
+# || follow its known exit status, and the rule loads the module only if the loading modprobe actually runs. Any
+# command this check does not know (modprobe -r, a script, a subshell) makes the whole rule unknown, so a compound rule
+# such as "modprobe --ignore-install mana && modprobe -r mana" is never counted as loading.
+classify_install() {
+    local module="$1" op segment kind status=0 loaded=0 run
+    case "$2" in *"\$("*|*"\`"*|*'('*|*'{'*|*'<'*|*'>'*) echo "unknown"; return ;; esac
+    while IFS=$'\037' read -r op segment; do
+        kind=$(classify_install_command "$module" "$segment")
+        [ "$kind" = "unknown" ] && { echo "unknown"; return; }
+        run=1
+        case "$op" in
+            '&&') [ "$status" -eq 0 ] || run=0 ;;
+            '||') [ "$status" -ne 0 ] || run=0 ;;
+        esac
+        [ "$run" -eq 1 ] || continue
+        case "$kind" in
+            loads) loaded=1; status=0 ;;
+            ok) status=0 ;;
+            fail) status=1 ;;
+        esac
+    done < <(printf '%s' "$2" | awk '{ s = $0; op = ""
+        while (match(s, /&&|\|\||;|\|/)) { print op "\037" substr(s, 1, RSTART - 1); op = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH) }
+        print op "\037" s }')
+    if [ "$loaded" -eq 1 ]; then echo "loads"; else echo "blocks"; fi
 }
 
 # --- Inventory -------------------------------------------------------------------------------------
@@ -619,21 +644,24 @@ for env in grub2/grubenv grub/grubenv; do
     if [ -f "$file" ]; then GRUBENV="$file"; break; fi
 done
 
-# GRUB_VAR_AWK evaluates one variable (GV_NAME) through a generated grub.cfg in execution order without running it:
-# load_env applies grubenv (at the start when the file has no load_env), an unconditional "set" replaces the value, a
-# "set" guarded only by [ -z "${name}" ] applies when the value is still empty (the RHEL kernelopts fallback), and
-# "unset" clears it. A "set" under any other condition or inside a menuentry/function makes the value one of several
-# possibilities. Exit 0 prints the value, 1 means not defined, 3 prints every possible value (ambiguous).
-GRUB_VAR_AWK=$(cat <<'AWK'
+# GRUB_ENV_AWK runs a generated grub.cfg symbolically, without executing it, and prints every variable it can define as
+# "name<TAB>status<TAB>values" with the possible values separated by \034. Status 0 is one value, 3 several, 2 unknown.
+# GRUB expands "..." and bare values when the "set" runs, so references are expanded with the environment at that
+# statement; '...' values are literal. load_env applies grubenv (GV_ENV) at its position, or at the start when the
+# file has no load_env. A "set" guarded only by [ -z "${name}" ] applies where the value is still empty (the RHEL
+# kernelopts fallback); a "set" or "unset" under any other condition, or inside a menuentry or function, adds its value
+# as a possibility. A reference to a variable that is not defined at that statement, or more than 32 combinations of
+# possibilities, makes the assigned variable unknown.
+GRUB_ENV_AWK=$(cat <<'AWK'
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 function value_of(s,   q, i, c, out) {
-    q = substr(s, 1, 1)
+    q = substr(s, 1, 1); VQ = ""
     if (q == "\"" || q == "\047") {
-        out = ""
+        VQ = q; out = ""
         for (i = 2; i <= length(s); i++) {
             c = substr(s, i, 1)
             if (c == q) return out
-            if (q == "\"" && c == "\\" && i < length(s)) { i++; c = substr(s, i, 1) }
+            if (q == "\"" && c == "\\" && i < length(s)) { i++; c = substr(s, i, 1); if (c == "$") c = "\035" }
             out = out c
         }
         return out
@@ -641,51 +669,88 @@ function value_of(s,   q, i, c, out) {
     sub(/[ \t].*$/, "", s)
     return s
 }
-function possible(v) { amb = 1; alts = alts " " v }
-function statement(s,   w, n, i, listed, mine, all, v) {
+function expand(text,   res, n, i, j, k, m, rest, name, lit, a, cnt, newres, nn) {
+    EXP_UNRES = 0; n = 1; res[1] = ""; rest = text
+    while (match(rest, /\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) {
+        lit = substr(rest, 1, RSTART - 1); name = substr(rest, RSTART + 1, RLENGTH - 1)
+        gsub(/[{}]/, "", name); rest = substr(rest, RSTART + RLENGTH)
+        for (i = 1; i <= n; i++) res[i] = res[i] lit
+        if (!(name in vals) || unres[name]) { EXP_UNRES = 1; continue }
+        cnt = split(vals[name], a, SEP); nn = 0
+        for (i = 1; i <= n; i++) for (j = 1; j <= cnt; j++) { nn++; newres[nn] = res[i] a[j] }
+        if (nn > 32) { EXP_UNRES = 1; nn = 32 }
+        for (k = 1; k <= nn; k++) res[k] = newres[k]
+        n = nn
+    }
+    m = res[1] rest
+    for (i = 2; i <= n; i++) m = m SEP res[i] rest
+    gsub(/\035/, "$", m)
+    return m
+}
+function union(name, v,   cur) {
+    cur = (name in vals) ? vals[name] : ""
+    vals[name] = cur SEP v
+}
+function apply_env(only,   v) {
+    for (v in envval) if (only == "" || index(" " only " ", " " v " ")) { vals[v] = envval[v]; unres[v] = 0 }
+}
+function statement(s,   w, n, i, listed, all, v, nm, raw, cnt, a, out) {
     s = trim(s)
     if (s == "") return
     if (s ~ /^then([ \t]|$)/) { s = trim(substr(s, 5)); if (s == "") return }
     if (s ~ /^(menuentry|submenu|function)[ \t]/) { if (s ~ /\{[ \t]*$/) brace++; return }
     if (s ~ /^\}/) { if (brace > 0) brace--; return }
     if (s ~ /^if[ \t]/) {
-        depth++
-        guard[depth] = (trim(substr(s, 3)) ~ ("^\\[[ \t]+-z[ \t]+\"?\\$\\{?" name "\\}?\"?[ \t]+\\]$")) ? "z" : "other"
+        depth++; guard[depth] = "other"
+        if (match(trim(substr(s, 3)), /^\[[ \t]+-z[ \t]+"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?[ \t]+\]$/)) {
+            nm = trim(substr(s, 3)); sub(/^\[[ \t]+-z[ \t]+"?\$\{?/, "", nm); sub(/\}?"?[ \t]+\]$/, "", nm)
+            guard[depth] = "z:" nm
+        }
         return
     }
     if (s ~ /^elif[ \t]/ || s ~ /^else([ \t]|$)/) { if (depth > 0) guard[depth] = "other"; return }
     if (s ~ /^fi([ \t]|$)/) { if (depth > 0) depth--; return }
     if (s ~ /^load_env([ \t]|$)/) {
-        n = split(s, w, /[ \t]+/); listed = 0; mine = 0
+        if (brace > 0) return
+        n = split(s, w, /[ \t]+/); listed = ""
         for (i = 2; i <= n; i++) {
             if (w[i] == "-f" || w[i] == "--file") { i++; continue }
             if (w[i] ~ /^-/) continue
-            listed = 1
-            if (w[i] == name) mine = 1
+            listed = listed " " w[i]
         }
-        if ((listed && !mine) || brace > 0 || !envdef) return
-        def = 1; val = envval; amb = 0; alts = ""
+        apply_env(trim(listed))
         return
     }
-    if (s ~ ("^set[ \t]+" name "=")) {
-        v = value_of(substr(s, index(s, "=") + 1))
-        if (brace > 0) { possible(v); return }
-        if (depth == 0) { def = 1; val = v; amb = 0; alts = ""; return }
+    if (match(s, /^set[ \t]+[A-Za-z_][A-Za-z0-9_]*=/)) {
+        nm = substr(s, 1, RLENGTH - 1); sub(/^set[ \t]+/, "", nm)
+        raw = value_of(substr(s, RLENGTH + 1))
+        if (VQ == "\047") { v = raw; EXP_UNRES = 0 } else v = expand(raw)
+        if (brace > 0) { union(nm, v); unres[nm] = unres[nm] || EXP_UNRES; return }
+        if (depth == 0) { vals[nm] = v; unres[nm] = EXP_UNRES; return }
         all = 1
-        for (i = 1; i <= depth; i++) if (guard[i] != "z") all = 0
-        if (all && !amb) { if (val == "") { def = 1; val = v }; return }
-        possible(v)
+        for (i = 1; i <= depth; i++) if (guard[i] != "z:" nm) all = 0
+        if (all) {
+            cnt = split((nm in vals) ? vals[nm] : "", a, SEP); out = ""
+            if (cnt == 0) { cnt = 1; a[1] = "" }
+            for (i = 1; i <= cnt; i++) out = out (i > 1 ? SEP : "") (a[i] == "" ? v : a[i])
+            vals[nm] = out; unres[nm] = unres[nm] || EXP_UNRES
+            return
+        }
+        union(nm, v); unres[nm] = unres[nm] || EXP_UNRES
         return
     }
-    if (s ~ ("^unset[ \t]+" name "([ \t]|$)")) {
-        if (brace == 0 && depth == 0) { def = 0; val = ""; amb = 0; alts = "" } else possible("")
+    if (match(s, /^unset[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+        nm = substr(s, 1, RLENGTH); sub(/^unset[ \t]+/, "", nm)
+        if (brace == 0 && depth == 0) { delete vals[nm]; unres[nm] = 0 } else union(nm, "")
     }
 }
-BEGIN {
-    name = ENVIRON["GV_NAME"]; envdef = ENVIRON["GV_ENVDEF"] + 0; envval = ENVIRON["GV_ENVVAL"]
-    if (!(ENVIRON["GV_HASLOAD"] + 0) && envdef) { def = 1; val = envval }
+BEGIN { SEP = "\034"; envfile = ENVIRON["GV_ENV"]; started = 0 }
+FILENAME == envfile {
+    if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { i = index($0, "="); envval[substr($0, 1, i - 1)] = substr($0, i + 1) }
+    next
 }
 {
+    if (!started) { started = 1; if (!(ENVIRON["GV_HASLOAD"] + 0)) apply_env("") }
     line = $0; cur = ""; q = ""
     for (i = 1; i <= length(line); i++) {
         c = substr(line, i, 1)
@@ -703,114 +768,139 @@ BEGIN {
     statement(cur)
 }
 END {
-    if (amb) { printf "%s%s", val, alts; exit 3 }
-    if (def) { printf "%s", val; exit 0 }
-    exit 1
+    if (!started && !(ENVIRON["GV_HASLOAD"] + 0)) apply_env("")
+    for (v in vals) {
+        n = split(vals[v], a, SEP)
+        printf "%s\t%s\t%s\n", v, (unres[v] ? 2 : (n > 1 ? 3 : 0)), vals[v]
+    }
 }
 AWK
 )
 
-# Prints the value GRUB gives variable $1 when it boots, evaluated through each generated grub.cfg in execution order
-# (see GRUB_VAR_AWK). Returns 0 with the value, 1 when it is not defined (different from defined and empty), 3 with
-# every possible value when it depends on a condition this check cannot evaluate or the grub.cfg files disagree, and
-# 2 when a grub.cfg cannot be evaluated.
-grub_variable() {
-    local name="$1" cfg env_def=0 env_val="" has_load out rc first="" first_rc=1 seen=0 differ=0 all=""
-    if [ -n "$GRUBENV" ] && grep -q "^${name}=" "$GRUBENV" 2>/dev/null; then
-        env_def=1
-        env_val=$(sed -n "s/^${name}=//p" "$GRUBENV" 2>/dev/null | head -n1)
-    fi
+# GRUB variables as GRUB sees them when a menu entry runs, from every generated grub.cfg (see GRUB_ENV_AWK) or, with no
+# grub.cfg, from grubenv alone. GV_STATUS[name] is 0 (one value), 3 (several possibilities, \034-separated in
+# GV_VALUE) or 2 (unknown); a name that is absent is not defined. grub.cfg files that disagree give several values.
+declare -A GV_VALUE=() GV_STATUS=()
+GV_LOADED=0
+load_grub_variables() {
+    local cfg has_load name status values files=0 env_file="${GRUBENV:-/dev/null}"
+    declare -A seen_in=()
+    GV_LOADED=1
     while IFS= read -r cfg; do
         [ -n "$cfg" ] || continue
+        files=$((files + 1))
         has_load=0
         grep -qE '(^|[;[:space:]])load_env([[:space:]]|;|$)' "$cfg" 2>/dev/null && has_load=1
-        out=$(GV_NAME="$name" GV_ENVDEF="$env_def" GV_ENVVAL="$env_val" GV_HASLOAD="$has_load" awk "$GRUB_VAR_AWK" "$cfg" 2>/dev/null) && rc=0 || rc=$?
-        if [ "$seen" -eq 0 ]; then first="$out"; first_rc="$rc"; seen=1
-        elif [ "$out" != "$first" ] || [ "$rc" != "$first_rc" ]; then differ=1; fi
-        all="$all $out"
+        while IFS=$'\t' read -r name status values; do
+            [ -n "$name" ] || continue
+            seen_in[$name]=$(( ${seen_in[$name]:-0} + 1 ))
+            if [ -z "${GV_STATUS[$name]+set}" ]; then
+                GV_STATUS[$name]="$status"; GV_VALUE[$name]="$values"
+            elif [ "${GV_VALUE[$name]}" != "$values" ] || [ "${GV_STATUS[$name]}" != "$status" ]; then
+                if [ "${GV_STATUS[$name]}" = 2 ] || [ "$status" = 2 ]; then GV_STATUS[$name]=2; else GV_STATUS[$name]=3; fi
+                GV_VALUE[$name]="${GV_VALUE[$name]}"$'\034'"$values"
+            fi
+        done < <(GV_ENV="$env_file" GV_HASLOAD="$has_load" awk "$GRUB_ENV_AWK" "$env_file" "$cfg" 2>/dev/null || echo "")
     done <<EOF
 $GRUB_CFG_FILES
 EOF
-    if [ "$seen" -eq 0 ]; then
-        [ "$env_def" -eq 1 ] || return 1
-        printf '%s' "$env_val"
-        return 0
+    if [ "$files" -eq 0 ] && [ -n "$GRUBENV" ]; then
+        while IFS= read -r line; do
+            [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+            GV_STATUS[${BASH_REMATCH[1]}]=0; GV_VALUE[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+        done < "$GRUBENV"
     fi
-    if [ "$differ" -eq 1 ]; then printf '%s' "$all"; return 3; fi
-    printf '%s' "$first"
-    return "$first_rc"
+    # Defined in one grub.cfg but not another: undefined is one more possibility.
+    for name in "${!seen_in[@]}"; do
+        if [ "${seen_in[$name]}" -lt "$files" ] && [ "${GV_STATUS[$name]}" != 2 ]; then
+            GV_STATUS[$name]=3; GV_VALUE[$name]="${GV_VALUE[$name]}"$'\034'
+        fi
+    done
 }
 
-declare -A GV_VALUE=() GV_STATUS=()
-# Cached grub_variable: sets LOOKUP_VALUE and returns grub_variable's status.
+# Sets LOOKUP_VALUE for GRUB variable $1 and returns 0 (one value), 1 (not defined), 2 (unknown) or 3 (possibilities,
+# \034-separated).
 grub_lookup() {
-    local name="$1" value rc
-    if [ -z "${GV_STATUS[$name]+set}" ]; then
-        value=$(grub_variable "$name") && rc=0 || rc=$?
-        GV_VALUE[$name]="$value"
-        GV_STATUS[$name]="$rc"
-    fi
-    LOOKUP_VALUE="${GV_VALUE[$name]}"
-    return "${GV_STATUS[$name]}"
+    [ "$GV_LOADED" -eq 1 ] || load_grub_variables
+    LOOKUP_VALUE=""
+    [ -n "${GV_STATUS[$1]+set}" ] || return 1
+    LOOKUP_VALUE="${GV_VALUE[$1]}"
+    return "${GV_STATUS[$1]}"
 }
 
-# Expands GRUB variable references ($kernelopts, ${extra}) in $1 into EXPANDED. A value can introduce new references
-# (set extra_args="module_blacklist=${disabled}"), so expansion repeats; a reference still left after eight passes
-# (a cycle such as a='$a x') is unresolved. Mode $2: "definite" drops ambiguous values, "full" substitutes every
-# possible value. EXPAND_UNRESOLVED and EXPAND_AMBIGUOUS list the references as "$name;".
-expand_refs() {
-    local text="$1" mode="$2" pass var name refs rc
+# Expands the GRUB variable references in boot arguments $1 the way the menu entry does - once, in place - into the
+# array EXPANSIONS, one element per combination of possible values (at most 64). References that cannot be resolved
+# are listed in EXPAND_UNRESOLVED as "$name;" and dropped; a value that still contains a reference after expansion (a
+# '...' or grubenv literal) is listed there too rather than guessed. EXPAND_AMBIGUOUS lists references with several
+# possible values.
+expand_args() {
+    local rest="$1" lit after ref name rc alt i
+    local -a alts next
+    EXPANSIONS=("")
     EXPAND_UNRESOLVED=""
     EXPAND_AMBIGUOUS=""
-    for pass in 1 2 3 4 5 6 7 8; do
-        refs=$(printf '%s' "$text" | grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' | sort -ru || true)
-        [ -n "$refs" ] || break
-        # Longest names first, so $kernelopts is replaced before a shorter $kernel could match its prefix.
-        for var in $refs; do
-            name="${var#\$}"; name="${name#\{}"; name="${name%\}}"
-            if grub_lookup "$name"; then rc=0; else rc=$?; fi
-            case "$rc" in
-                0) text=${text//"$var"/"$LOOKUP_VALUE"} ;;
-                3)
-                    case "$EXPAND_AMBIGUOUS" in *"$var;"*) ;; *) EXPAND_AMBIGUOUS="${EXPAND_AMBIGUOUS}${var};" ;; esac
-                    if [ "$mode" = "full" ]; then text=${text//"$var"/"$LOOKUP_VALUE"}; else text=${text//"$var"/}; fi
-                    ;;
-                *)
-                    case "$EXPAND_UNRESOLVED" in *"$var;"*) ;; *) EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${var};" ;; esac
-                    text=${text//"$var"/}
-                    ;;
-            esac
+    while [[ "$rest" == *'$'* ]]; do
+        lit="${rest%%\$*}"; after="${rest#*\$}"
+        for i in "${!EXPANSIONS[@]}"; do EXPANSIONS[$i]="${EXPANSIONS[$i]}$lit"; done
+        if [[ "$after" =~ ^(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(.*)$ ]]; then
+            ref="\$${BASH_REMATCH[1]}"; name="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"; rest="${BASH_REMATCH[4]}"
+        else
+            for i in "${!EXPANSIONS[@]}"; do EXPANSIONS[$i]="${EXPANSIONS[$i]}\$"; done
+            rest="$after"
+            continue
+        fi
+        if grub_lookup "$name"; then rc=0; else rc=$?; fi
+        case "$rc" in
+            0) for i in "${!EXPANSIONS[@]}"; do EXPANSIONS[$i]="${EXPANSIONS[$i]}$LOOKUP_VALUE"; done ;;
+            3)
+                case "$EXPAND_AMBIGUOUS" in *"$ref;"*) ;; *) EXPAND_AMBIGUOUS="${EXPAND_AMBIGUOUS}${ref};" ;; esac
+                IFS=$'\034' read -r -d '' -a alts < <(printf '%s\034' "$LOOKUP_VALUE") || true
+                next=()
+                for i in "${!EXPANSIONS[@]}"; do for alt in "${alts[@]}"; do next+=("${EXPANSIONS[$i]}$alt"); done; done
+                if [ "${#next[@]}" -gt 64 ]; then
+                    EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${ref};"
+                    next=("${next[@]:0:64}")
+                fi
+                EXPANSIONS=("${next[@]}")
+                ;;
+            *) case "$EXPAND_UNRESOLVED" in *"$ref;"*) ;; *) EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${ref};" ;; esac ;;
+        esac
+    done
+    for i in "${!EXPANSIONS[@]}"; do
+        EXPANSIONS[$i]="${EXPANSIONS[$i]}$rest"
+        while [[ "${EXPANSIONS[$i]}" =~ (\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)) ]]; do
+            ref="${BASH_REMATCH[1]}"
+            case "$EXPAND_UNRESOLVED" in *"$ref;"*) ;; *) EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${ref};" ;; esac
+            EXPANSIONS[$i]="${EXPANSIONS[$i]//"$ref"/}"
         done
-        : "$pass"
     done
-    for var in $(printf '%s' "$text" | grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' | sort -ru || true); do
-        case "$EXPAND_UNRESOLVED" in *"$var;"*) ;; *) EXPAND_UNRESOLVED="${EXPAND_UNRESOLVED}${var};" ;; esac
-        text=${text//"$var"/}
-    done
-    EXPANDED="$text"
 }
 
 # Boot entries for the newest kernel, kept separately: a recovery or custom entry must not decide the verdict for the
-# entry GRUB boots. ENTRY_ID is the BLS entry ID; ENTRY_FIRST is 1 for the first linux line of a grub.cfg (entry 0).
+# entry GRUB boots. ENTRY_BLOCKS holds the driver blocks present in every possible expansion of the entry's arguments;
+# ENTRY_ID is the BLS entry ID; ENTRY_FIRST is 1 for the first linux line of a grub.cfg (entry 0).
 ENTRY_SOURCE=()
-ENTRY_ARGS=()
+ENTRY_BLOCKS=()
 ENTRY_UNRESOLVED=()
 ENTRY_ID=()
 ENTRY_FIRST=()
 add_boot_entry() {   # $1=source $2=raw arguments $3=BLS id $4=first linux line of its grub.cfg (0|1)
-    local source="$1" definite unresolved ambiguous ref list=""
-    expand_refs "$2" definite
-    definite="$EXPANDED"; unresolved="$EXPAND_UNRESOLVED"; ambiguous="$EXPAND_AMBIGUOUS"
-    if [ -n "$ambiguous" ]; then
-        # A value that depends on a condition matters only if one of its possibilities changes what is blocked.
-        expand_refs "$2" full
-        if [ "$(cmdline_blocks "$EXPANDED" | sort -u)" != "$(cmdline_blocks "$definite" | sort -u)" ]; then
-            unresolved="${unresolved}${ambiguous}"
+    local source="$1" unresolved blocks common="" i ref list="" differ=0
+    expand_args "$2"
+    unresolved="$EXPAND_UNRESOLVED"
+    for i in "${!EXPANSIONS[@]}"; do
+        blocks=$(cmdline_blocks "${EXPANSIONS[$i]}" | sort -u)
+        if [ "$i" -eq 0 ]; then common="$blocks"
+        elif [ "$blocks" != "$common" ]; then
+            differ=1
+            common=$(comm -12 <(printf '%s\n' "$common") <(printf '%s\n' "$blocks") || true)
         fi
-    fi
+    done
+    # A value that depends on a condition matters only if one of its possibilities changes what is blocked.
+    [ "$differ" -eq 1 ] && unresolved="${unresolved}${EXPAND_AMBIGUOUS}"
     for ref in ${unresolved//;/ }; do list="${list}${source}:${ref};"; done
     ENTRY_SOURCE+=("$source")
-    ENTRY_ARGS+=("$definite")
+    ENTRY_BLOCKS+=("$common")
     ENTRY_UNRESOLVED+=("$list")
     ENTRY_ID+=("$3")
     ENTRY_FIRST+=("$4")
@@ -914,7 +1004,25 @@ EOF
         add_boot_entry "$guest" "$options" "$id" 0
     done < <(guest_files /boot/loader/entries '*.conf')
 fi
-if [ "${#ENTRY_ARGS[@]}" -gt 0 ]; then BOOT_ENTRY_FOUND="true"; fi
+if [ "${#ENTRY_BLOCKS[@]}" -gt 0 ]; then BOOT_ENTRY_FOUND="true"; fi
+
+# The kernel of GRUB's entry 0: the first linux line of grub.cfg, or with BLS (blscfg lists entries newest first) the
+# newest kernel with an entry. Empty when it cannot be established.
+FIRST_ENTRY_KERNEL=""
+if [ "$BOOT_MOUNT_MODE" != "not-mounted" ]; then
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        FIRST_ENTRY_KERNEL=$(awk '$1 ~ /^linux(efi|16)?$/ { n = split($2, p, "/"); k = p[n]; sub(/^vmlinuz-/, "", k); print k; exit }' "$file" 2>/dev/null || true)
+        [ -n "$FIRST_ENTRY_KERNEL" ] && break
+    done <<EOF
+$GRUB_CFG_FILES
+EOF
+    if [ -z "$FIRST_ENTRY_KERNEL" ]; then
+        FIRST_ENTRY_KERNEL=$(while IFS=$'\t' read -r _ entry; do
+            [ -n "$entry" ] && awk '$1 == "linux" { n = split($2, p, "/"); k = p[n]; sub(/^vmlinuz-/, "", k); print k; exit }' "$entry" 2>/dev/null
+        done < <(guest_files /boot/loader/entries '*.conf') | grep -v -- '-rescue' | sort -V | tail -n1 || true)
+    fi
+fi
 
 PENDING_BLOCKS=""
 while read -r module token; do
@@ -932,12 +1040,20 @@ done < <(cmdline_blocks "$PENDING_ARGS")
 # older kernel and cannot be resolved reliably offline, so it also makes the result unknown. When neither grub.cfg
 # nor grubenv can be read, the default cannot be established and is unknown.
 
-# Prints "<status> <kernel>" for boot target $1: newest, older <kernel>, or unknown.
+# Prints "<status> <kernel>" for boot target $1: newest, older <kernel>, or unknown. An empty target or 0 is GRUB's
+# first menu entry, whose kernel is FIRST_ENTRY_KERNEL; with $2=pending it is the entry the next grub-mkconfig writes
+# first, which is the newest kernel.
 classify_boot_target() {
     local target="$1" kernel
     [ -n "$NEWEST_KERNEL" ] || { echo newest; return; }
     case "$target" in
-        ''|0|*"$NEWEST_KERNEL"*) echo newest; return ;;
+        ''|0)
+            [ "${2:-}" = "pending" ] && { echo newest; return; }
+            [ -n "$FIRST_ENTRY_KERNEL" ] || { echo unknown; return; }
+            target="vmlinuz-$FIRST_ENTRY_KERNEL"
+            [ "$FIRST_ENTRY_KERNEL" = "$NEWEST_KERNEL" ] && { echo newest; return; }
+            ;;
+        *"$NEWEST_KERNEL"*) echo newest; return ;;
     esac
     for kernel in $KERNELS; do
         [ "$kernel" = "$NEWEST_KERNEL" ] && continue
@@ -985,7 +1101,7 @@ elif [ "$GENERATED_DEFAULT_FOUND" = "true" ]; then
 elif [ -n "$GRUB_CFG_FILES" ]; then
     BOOT_DEFAULT_TARGET=""; BOOT_DEFAULT_SOURCE="grub.cfg"    # no "set default": GRUB boots the first entry
 elif [ -n "$GRUBENV" ] && grep -q '^saved_entry=' "$GRUBENV" 2>/dev/null; then
-    BOOT_DEFAULT_TARGET=$(grub_variable saved_entry 2>/dev/null || echo ""); BOOT_DEFAULT_SOURCE="grubenv saved_entry"
+    BOOT_DEFAULT_TARGET=$(expand_grub_target "\${saved_entry}"); BOOT_DEFAULT_SOURCE="grubenv saved_entry"
 fi
 
 BOOT_DEFAULT_KERNEL=""
@@ -1006,7 +1122,7 @@ fi
 # Report-only: the default grub-mkconfig will write next time.
 PENDING_BOOT_DEFAULT="${GRUB_SETTING[GRUB_DEFAULT]}"
 if [ -n "$PENDING_BOOT_DEFAULT" ] && [ "$PENDING_BOOT_DEFAULT" != "saved" ]; then
-    read -r pending_status _ <<< "$(classify_boot_target "$PENDING_BOOT_DEFAULT")"
+    read -r pending_status _ <<< "$(classify_boot_target "$PENDING_BOOT_DEFAULT" pending)"
     if [ "$pending_status" != "$BOOT_DEFAULT_STATUS" ]; then
         Log-Warning "GRUB_DEFAULT=$PENDING_BOOT_DEFAULT in the grub defaults takes effect at the next grub-mkconfig and would select a different entry ($pending_status) than the current one."
     fi
@@ -1016,23 +1132,23 @@ fi
 # grub.cfg when the default is entry 0. Otherwise every entry for the kernel is considered: arguments that block a
 # driver in all of them are established, and entries that disagree make the command line unknown.
 SELECTED_ENTRIES=()
-entry_count=${#ENTRY_ARGS[@]}
+entry_count=${#ENTRY_BLOCKS[@]}
 if [ "$entry_count" -eq 1 ]; then
     SELECTED_ENTRIES=(0)
 elif [ "$entry_count" -gt 1 ]; then
-    for i in "${!ENTRY_ARGS[@]}"; do
+    for i in "${!ENTRY_BLOCKS[@]}"; do
         if [ -n "${ENTRY_ID[$i]}" ] && [ "${ENTRY_ID[$i]}" = "$BOOT_DEFAULT_TARGET" ]; then SELECTED_ENTRIES=("$i"); break; fi
     done
     if [ "${#SELECTED_ENTRIES[@]}" -eq 0 ] && [ -n "$BOOT_DEFAULT_SOURCE" ]; then
         case "$BOOT_DEFAULT_TARGET" in
             ''|0)
-                for i in "${!ENTRY_ARGS[@]}"; do
+                for i in "${!ENTRY_BLOCKS[@]}"; do
                     if [ "${ENTRY_FIRST[$i]}" = "1" ]; then SELECTED_ENTRIES=("$i"); break; fi
                 done
                 ;;
         esac
     fi
-    if [ "${#SELECTED_ENTRIES[@]}" -eq 0 ]; then SELECTED_ENTRIES=("${!ENTRY_ARGS[@]}"); fi
+    if [ "${#SELECTED_ENTRIES[@]}" -eq 0 ]; then SELECTED_ENTRIES=("${!ENTRY_BLOCKS[@]}"); fi
 fi
 BOOT_ENTRY_STATUS="none"
 COMMON_BLOCKS=""
@@ -1044,7 +1160,7 @@ if [ "${#SELECTED_ENTRIES[@]}" -gt 0 ]; then
         i="${SELECTED_ENTRIES[$n]}"
         case "$BOOT_ARGS_SOURCES" in *"${ENTRY_SOURCE[$i]};"*) ;; *) BOOT_ARGS_SOURCES="${BOOT_ARGS_SOURCES}${ENTRY_SOURCE[$i]};" ;; esac
         BOOT_ARGS_UNRESOLVED="${BOOT_ARGS_UNRESOLVED}${ENTRY_UNRESOLVED[$i]}"
-        blocks=$(cmdline_blocks "${ENTRY_ARGS[$i]}" | sort -u)
+        blocks="${ENTRY_BLOCKS[$i]}"
         if [ "$n" -eq 0 ]; then
             first_blocks="$blocks"; COMMON_BLOCKS="$blocks"
         else
