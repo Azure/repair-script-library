@@ -165,6 +165,16 @@ ForEach ($accepted in @(@(1, 0), @(1, 32), @(0, 32), @(5, 36))) {
     $m = New-Manifest -Changes @(@{ key = "Enum\$($vf.path)"; name = 'ConfigFlags'; before = $accepted[0]; after = $accepted[1] })
     Assert-Equal 0 @(Test-ManaRollbackManifest -Manifest $m -Offline $offline -Targets $targets).Count "ConfigFlags $($accepted[0]) -> $($accepted[1]) (reinstall set and/or disabled cleared) must be accepted."
 }
+# Live finding: rerunning Rollback after the first one removed the MANA packages. Mana/mana_bus are no longer package or
+# device services, but their Start already holds the original value, so there is nothing to write: accepted. A
+# non-MANA service whose Start is not the original (storvsc at 0) is still rejected.
+$rerun = [pscustomobject]@{ controlSetFound = $true; services = @(); devices = @($vf.path, $nic.path); serviceStart = @{ 'mana_bus' = [uint32]4 } }
+Assert-Equal 0 @(Test-ManaRollbackManifest -Manifest (New-Manifest) -Offline $offline -Targets $rerun).Count 'A service already restored to its original Start is accepted on a Rollback rerun.'
+$notRestored = [pscustomobject]@{ controlSetFound = $true; services = @(); devices = @($vf.path, $nic.path); serviceStart = @{ 'mana_bus' = [uint32]3 } }
+Assert-True (@(Test-ManaRollbackManifest -Manifest (New-Manifest) -Offline $offline -Targets $notRestored).Count -gt 0) 'A non-MANA service that still needs a write is rejected.'
+$storvsc = New-Manifest -Changes @(@{ key = 'Services\storvsc'; name = 'Start'; before = 4; after = 3 })
+$storvscNow = [pscustomobject]@{ controlSetFound = $true; services = @(); devices = @(); serviceStart = @{ 'storvsc' = [uint32]0 } }
+Assert-True (@(Test-ManaRollbackManifest -Manifest $storvsc -Offline $offline -Targets $storvscNow).Count -gt 0) 'storvsc at Start 0 can never be disabled by Rollback.'
 $missingSet = [pscustomobject]@{ controlSetFound = $false; services = @(); devices = @() }
 Assert-True (@(Test-ManaRollbackManifest -Manifest (New-Manifest) -Offline $offline -Targets $missingSet).Count -gt 0) 'A manifest whose control set is not on the disk must be rejected.'
 Write-Host "PASS: rollback manifest validation (valid plus $($rejected.Count) rejections)."

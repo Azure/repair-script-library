@@ -220,7 +220,9 @@ function Test-ManaRollbackManifest {
     # Validates a manifest before Rollback touches anything. Returns the reasons it is unusable; empty means usable.
     # Only the changes Repair can make are accepted: Start 4 -> 3 on a service in $Targets.services, and on a device in
     # $Targets.devices a ConfigFlags change that only sets the reinstall bit and/or clears the disabled bit. $Targets lists the MANA services and devices found
-    # in the manifest's control set on the attached disk (see Get-ManaRollbackTarget).
+    # in the manifest's control set on the attached disk (see Get-ManaRollbackTarget). A service that is no longer a MANA
+    # service is still accepted when its Start already holds the recorded original value ($Targets.serviceStart): a
+    # rerun after a Rollback that removed the MANA packages then has nothing to write there, so nothing can be disabled.
     Param([Parameter(Mandatory = $true)]$Manifest, [Parameter(Mandatory = $true)]$Offline, $Targets)
 
     $reasons = @()
@@ -244,7 +246,11 @@ function Test-ManaRollbackManifest {
             $service = $Matches[1]
             if ("$($change.name)" -ne 'Start') { $reasons += "invalid value name '$($change.name)' for $($change.key)" }
             elseif ($before -ne $serviceDisabled -or $after -ne $demandStart) { $reasons += "unexpected Start change $before -> $after for $($change.key)" }
-            elseif ($services -notcontains $service) { $reasons += "$service is not a MANA driver service on the attached disk" }
+            elseif ($services -notcontains $service) {
+                $restored = $Targets -and $Targets.serviceStart -and $Targets.serviceStart.ContainsKey($service) -and
+                    $null -ne $Targets.serviceStart[$service] -and [int]$Targets.serviceStart[$service] -eq $before
+                if (-not $restored) { $reasons += "$service is not a MANA driver service on the attached disk" }
+            }
         }
         else {
             $device = "$($change.key)" -replace '^Enum\\', ''
@@ -315,10 +321,12 @@ function Resolve-ManaDriverRemoval {
 
 function Get-ManaRollbackTarget {
     # The MANA services and device instances in control set $ControlSet of the attached disk, read with the in-memory
-    # offreg reader: the only registry targets a manifest may name.
-    Param([Parameter(Mandatory = $true)][string]$WindowsRoot, [Parameter(Mandatory = $true)][string]$ControlSet)
+    # offreg reader: the only registry targets a manifest may name. serviceStart holds the current Start of each service
+    # in $ServiceNames (the services the manifest names), so a value Rollback already restored can be recognised.
+    Param([Parameter(Mandatory = $true)][string]$WindowsRoot, [Parameter(Mandatory = $true)][string]$ControlSet,
+        [AllowEmptyCollection()][string[]]$ServiceNames = @())
 
-    $targets = [pscustomobject]@{ controlSetFound = $false; services = @(); devices = @() }
+    $targets = [pscustomobject]@{ controlSetFound = $false; services = @(); devices = @(); serviceStart = @{} }
     if ($ControlSet -notmatch $controlSetPattern) { return $targets }
     $system = Open-OfflineRegistryReader -Path "$WindowsRoot\System32\config\SYSTEM"
     try {
@@ -328,6 +336,9 @@ function Get-ManaRollbackTarget {
         $targets.devices = @($devices | ForEach-Object { $_.path })
         $packageServices = @((Get-OfflineDriverPackage -WindowsRoot $WindowsRoot -InfPrefix 'mana').packages | ForEach-Object { $_.services })
         $targets.services = @(@($packageServices) + @($devices | ForEach-Object { "$($_.service)" }) | Where-Object { $_ -match $servicePattern } | Sort-Object -Unique)
+        ForEach ($name in @($ServiceNames | Where-Object { $_ -match $servicePattern })) {
+            $targets.serviceStart[$name] = $system.ReadDword("$ControlSet\Services\$name", 'Start')
+        }
     }
     finally { $system.Dispose() }
     return $targets
@@ -473,7 +484,8 @@ try {
             throw "Mode=Rollback requires BackupFile=<full path> to the mana-repair-manifest.json written by Repair. Not found: '$BackupFile'."
         }
         $manifest = Read-ManaManifest -Path $BackupFile
-        $targets = Get-ManaRollbackTarget -WindowsRoot $windowsRoot -ControlSet "$($manifest.controlSet)"
+        $manifestServices = @($manifest.registryChanges | Where-Object { "$($_.key)" -match '^Services\\' } | ForEach-Object { "$($_.key)" -replace '^Services\\', '' })
+        $targets = Get-ManaRollbackTarget -WindowsRoot $windowsRoot -ControlSet "$($manifest.controlSet)" -ServiceNames $manifestServices
         $reasons = @(Test-ManaRollbackManifest -Manifest $manifest -Offline $offline -Targets $targets)
         if ($reasons.Count) { throw "BackupFile '$BackupFile' cannot be used: $($reasons -join '; '). No changes were made." }
 
