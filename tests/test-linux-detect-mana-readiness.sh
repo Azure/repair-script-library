@@ -516,9 +516,11 @@ GRUB_EXTRA='$extra_args' kernel "$R" 6.8.0-1073-azure module module yes
 sed -i '1i set extra_args="console=ttyS0 module_blacklist=mana"' "$R/boot/grub/grub.cfg"
 run_case grub-cfg-var-resolved "$L" '"verdict":"NOT_READY"' 'mana-driver-disabled;' '"kernelCommandLine":"established"'
 
-# ...and making the command line unknown when they cannot be resolved offline.
+# ...and making the command line unknown when they cannot be resolved offline: here grubenv is a link to a partition
+# that is not on the disk, so a variable not set in grub.cfg may be set there.
 L=$(new_image grub-cfg-var-unresolved ext4); R="$WORK/grub-cfg-var-unresolved.mnt"
 GRUB_EXTRA='$kernelopts' kernel "$R" 6.8.0-1073-azure module module yes
+ln -s /boot/efi/EFI/ubuntu/grubenv "$R/boot/grub/grubenv"
 run_case grub-cfg-var-unresolved "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' '"kernelCommandLineUnresolved":"/boot/grub/grub.cfg:$kernelopts;"'
 
 # Control characters are valid in Linux file names; every one must be escaped so the evidence stays valid JSON.
@@ -757,6 +759,40 @@ printf 'linux /vmlinuz-5.14.0-427.el9.x86_64\noptions root=UUID=0000 ro\n' > "$R
 printf 'set default="${saved_entry}"\nblscfg\n' > "$R/boot/grub2/grub.cfg"
 printf 'saved_entry=abc-5.14.0-427.el9.x86_64+debug\n' > "$R/boot/grub2/grubenv"
 run_case debug-kernel-default "$L" '"verdict":"UNKNOWN"' 'boot-default-kernel-not-newest;' '"bootDefaultKernel":"5.14.0-427.el9.x86_64+debug"'
+
+# Live finding (AlmaLinux 8.10 without tuned): BLS options reference $tuned_params, which nothing sets. GRUB expands
+# a variable that is never set to an empty string, so once every source of GRUB variables has been read the command
+# line is established (the grub.cfg sources custom.cfg only if it exists, and it does not).
+rhel_grub_cfg='load_env -f ${config_directory}/grubenv
+if [ -z "${kernelopts}" ]; then
+  set kernelopts="root=UUID=0000 ro"
+fi
+set default="${saved_entry}"
+blscfg
+if [ -f  ${config_directory}/custom.cfg ]; then
+  source ${config_directory}/custom.cfg
+elif [ -z "${config_directory}" -a -f  $prefix/custom.cfg ]; then
+  source $prefix/custom.cfg;
+fi'
+for variant in unset custom dynamic; do
+    L=$(new_image "tuned-params-$variant" ext4); R="$WORK/tuned-params-$variant.mnt"
+    kernel "$R" 4.18.0-553.el8_10.x86_64 module module yes
+    rm -rf "$R/boot/grub"; mkdir -p "$R/boot/loader/entries" "$R/boot/grub2"
+    printf 'linux /vmlinuz-4.18.0-553.el8_10.x86_64\noptions $kernelopts $tuned_params\n' > "$R/boot/loader/entries/abc-4.18.0-553.el8_10.x86_64.conf"
+    printf '%s\n' "$rhel_grub_cfg" > "$R/boot/grub2/grub.cfg"
+    printf 'saved_entry=abc-4.18.0-553.el8_10.x86_64\nkernelopts=root=UUID=0000 ro console=ttyS0\n' > "$R/boot/grub2/grubenv"
+    case "$variant" in
+        unset) run_case tuned-params-unset "$L" '"verdict":"READY"' '"kernelCommandLine":"established"' '"bootDefaultStatus":"newest"' ;;
+        custom)
+            # A custom.cfg that exists is sourced and could set it: unknown.
+            printf 'set tuned_params="module_blacklist=mana"\n' > "$R/boot/grub2/custom.cfg"
+            run_case tuned-params-custom "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' '"kernelCommandLineUnresolved":"/boot/loader/entries/abc-4.18.0-553.el8_10.x86_64.conf:$tuned_params;"' ;;
+        dynamic)
+            # A command that sets it at boot (regexp/search/probe --set) cannot be followed offline: unknown.
+            printf 'regexp --set=tuned_params "(.*)" "$cmdpath"\n' >> "$R/boot/grub2/grub.cfg"
+            run_case tuned-params-dynamic "$L" '"verdict":"UNKNOWN"' 'kernel-command-line-unknown;' ;;
+    esac
+done
 
 rm -rf "$WORK"
 echo "RESULT: $pass passed, $fail failed"

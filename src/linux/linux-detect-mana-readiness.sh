@@ -917,12 +917,58 @@ EOF
     done
 }
 
+# True when every place GRUB could take a variable from was read: at least one generated grub.cfg, grubenv whenever
+# the disk has one (a dangling link means it is on a partition that could not be read), no eval, and no sourced file
+# that exists (grub.cfg sources ${config_directory}/custom.cfg only if it is there). Computed once.
+GRUB_SOURCES_COMPLETE=""
+grub_sources_complete() {
+    local cfg env host dir target
+    if [ -z "$GRUB_SOURCES_COMPLETE" ]; then
+        GRUB_SOURCES_COMPLETE=1
+        [ -n "$GRUB_CFG_FILES" ] || GRUB_SOURCES_COMPLETE=0
+        for env in /boot/grub2/grubenv /boot/grub/grubenv; do
+            host=$(guest_to_host "$env")
+            if { [ -e "$host" ] || [ -L "$host" ]; } && [ -z "$GRUBENV" ]; then GRUB_SOURCES_COMPLETE=0; fi
+        done
+        while IFS= read -r cfg; do
+            if [ -z "$cfg" ] || [ "$GRUB_SOURCES_COMPLETE" != 1 ]; then continue; fi
+            grep -qE '(^|[;[:space:]])eval([[:space:]]|$)' "$cfg" 2>/dev/null && GRUB_SOURCES_COMPLETE=0
+            dir=$(dirname "$cfg")
+            while IFS= read -r target; do
+                [ -n "$target" ] || continue
+                target="${target//\"/}"
+                case "$target" in
+                    "\${config_directory}/"*|"\$config_directory/"*|"\${prefix}/"*|"\$prefix/"*)
+                        if [ -e "$dir/${target##*/}" ]; then GRUB_SOURCES_COMPLETE=0; fi ;;
+                    *) GRUB_SOURCES_COMPLETE=0 ;;
+                esac
+            done < <(grep -oE '(^|[;[:space:]])(source|\.)[[:space:]]+[^;[:space:]]+' "$cfg" 2>/dev/null | awk '{ print $NF }' || true)
+        done <<EOF
+$GRUB_CFG_FILES
+EOF
+    fi
+    [ "$GRUB_SOURCES_COMPLETE" = 1 ]
+}
+
 # Sets LOOKUP_VALUE for GRUB variable $1 and returns 0 (one value), 1 (not defined), 2 (unknown) or 3 (possibilities,
-# \034-separated).
+# \034-separated). GRUB expands a variable that is never set to an empty string: when every source of GRUB variables
+# was read and nothing sets this one dynamically (search/regexp/probe --set), it is defined and empty. Otherwise it
+# stays not defined, which leaves the command line unknown rather than guessing.
 grub_lookup() {
+    local cfg dynamic=0
     [ "$GV_LOADED" -eq 1 ] || load_grub_variables
     LOOKUP_VALUE=""
-    [ -n "${GV_STATUS[$1]+set}" ] || return 1
+    if [ -z "${GV_STATUS[$1]+set}" ]; then
+        grub_sources_complete || return 1
+        while IFS= read -r cfg; do
+            [ -n "$cfg" ] || continue
+            grep -qE -- "--set(=|[[:space:]]+)$1([[:space:];]|\$)" "$cfg" 2>/dev/null && dynamic=1
+        done <<EOF
+$GRUB_CFG_FILES
+EOF
+        [ "$dynamic" -eq 0 ] || return 1
+        return 0
+    fi
     LOOKUP_VALUE="${GV_VALUE[$1]}"
     return "${GV_STATUS[$1]}"
 }
