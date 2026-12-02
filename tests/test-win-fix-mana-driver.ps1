@@ -293,6 +293,26 @@ try {
     try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 3 4) -ControlSet ControlSet001 -AcceptTarget | Out-Null } catch { $threw = $_.Exception.Message -match 'expected 3' }
     Assert-True $threw 'Rollback still rejects any other value.'
 
+    # Rollback of a combined enable + reinstall change (ConfigFlags 1 -> 32) after Plug and Play used the reinstall bit:
+    # the value reads 0, and the disabled bit is still restored. Any other value is a conflict.
+    $undo = @(Get-ManaRollbackRegistryChange -RegistryChanges @([pscustomobject]@{ key = $deviceKey; name = 'ConfigFlags'; before = 1; after = 32 }))
+    Assert-Equal '32|0|1' "$($undo[0].from)|$($undo[0].alternateFrom)|$($undo[0].to)" 'The undo accepts the recorded value or the value with the reinstall bit used.'
+    Set-ItemProperty -Path "$scratch\$deviceKey" -Name ConfigFlags -Value 0 -Type DWord
+    $result = Set-OfflineRegistryDword -Changes $undo -ControlSet ControlSet001 -AcceptTarget
+    Assert-Equal 1 (Get-ItemProperty "$scratch\$deviceKey").ConfigFlags 'The disabled bit is restored after the reinstall bit was used.'
+    Assert-Equal 1 @($result.Applied).Count 'The restore is reported as applied.'
+    Set-ItemProperty -Path "$scratch\$deviceKey" -Name ConfigFlags -Value 0x400 -Type DWord
+    $threw = $false
+    try { Set-OfflineRegistryDword -Changes $undo -ControlSet ControlSet001 -AcceptTarget | Out-Null } catch { $threw = $_.Exception.Message -match 'expected 32' }
+    Assert-True $threw 'An unrelated ConfigFlags value is a conflict, not silently skipped.'
+    # A reinstall-only change whose bit was used is already at its original value.
+    Set-ItemProperty -Path "$scratch\$deviceKey" -Name ConfigFlags -Value 0 -Type DWord
+    $undo = @(Get-ManaRollbackRegistryChange -RegistryChanges @([pscustomobject]@{ key = $deviceKey; name = 'ConfigFlags'; before = 0; after = 32 }))
+    $result = Set-OfflineRegistryDword -Changes $undo -ControlSet ControlSet001 -AcceptTarget
+    Assert-Equal 1 @($result.AlreadyDone).Count 'A used reinstall-only change needs nothing.'
+    $undo = @(Get-ManaRollbackRegistryChange -RegistryChanges @([pscustomobject]@{ key = 'Services\mana_bus'; name = 'Start'; before = 4; after = 3 }))
+    Assert-True ($null -eq $undo[0].alternateFrom) 'A Start change has no alternate value.'
+
     # A write that fails part-way must return the values already written, so Rollback can undo them.
     Set-ItemProperty -Path "$scratch\Services\mana_bus" -Name Start -Value 4 -Type DWord
     Set-ItemProperty -Path "$scratch\$deviceKey" -Name ConfigFlags -Value 0 -Type DWord
@@ -322,7 +342,7 @@ try {
     Assert-Equal 3 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'The value was written before the read-back failed.'
     Assert-Equal 'Services\mana_bus' (@($result.Applied | ForEach-Object { $_.key }) -join ',') 'The written value is in Applied; nothing after the failure is written.'
     Assert-True ($result.Error -match 'simulated read-back failure') 'The read-back failure is returned to the caller.'
-    Write-Host 'PASS: registry write path (stale-plan gate, missing key, exact control set, offline-target gate, .reg backup, read-back, rollback, used reinstall flag, partial failure, failed read-back recorded, rerun Rollback).'
+    Write-Host 'PASS: registry write path (stale-plan gate, missing key, exact control set, offline-target gate, .reg backup, read-back, rollback, used reinstall flag, partial failure, failed read-back recorded, rerun Rollback, used reinstall bit).'
 }
 finally {
     Remove-Item -Path $scratchRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -131,8 +131,14 @@ function Get-Disk-Partitions-v3 {
                 # Windows keeps a disk offline when its disk ID matches another disk, which is what a copy of
                 # an OS disk looks like on a repair VM built from the same image. Onlining it makes Windows
                 # rewrite the ID, and a read-only attempt instead hides the disk and leaves a read-only flag
-                # on the repair VM that follows the ID to every later copy. Leave it exactly as found.
-                $sameId = @($allDisks | Where-Object { $_.Number -ne $disk.Number -and $disk.Guid -and "$($_.Guid)" -eq "$($disk.Guid)" })
+                # on the repair VM that follows the ID to every later copy. Leave it exactly as found. The disk ID
+                # is the GPT disk GUID, or the MBR disk signature on a Generation 1 disk, whose Guid is empty; the
+                # collision is detected here even while OfflineReason still reads Policy.
+                $sameId = @($allDisks | Where-Object {
+                        $_.Number -ne $disk.Number -and (
+                            ($disk.Guid -and "$($_.Guid)" -eq "$($disk.Guid)") -or
+                            ("$($disk.PartitionStyle)" -eq 'MBR' -and "$($_.PartitionStyle)" -eq 'MBR' -and $disk.Signature -and [uint32]$_.Signature -eq [uint32]$disk.Signature))
+                    })
                 if ("$($disk.OfflineReason)" -eq 'Collision' -or $sameId.Count) {
                     Write-V3Log -Level Warning -Message "Get-Disk-Partitions-v3: disk $($disk.Number) is offline because its disk ID collides with another disk. Bringing it online would rewrite its disk ID, so it was left untouched. Skipping."
                     continue

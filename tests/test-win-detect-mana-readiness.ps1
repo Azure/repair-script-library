@@ -261,7 +261,7 @@ function New-FakeHive {
     $r = [pscustomobject]@{ Values = $Values }
     $r | Add-Member ScriptMethod ReadDword { Param($key, $name) $this.Values["$key|$name"] }
     $r | Add-Member ScriptMethod ReadString { Param($key, $name) $this.Values["$key|$name"] }
-    $r | Add-Member ScriptMethod GetSubKeyNames { Param($key) $null }
+    $r | Add-Member ScriptMethod GetSubKeyNames { Param($key) if ($key -eq 'ControlSet001') { , @('Services') } else { $null } }
     $r | Add-Member ScriptMethod Dispose { }
     return $r
 }
@@ -297,6 +297,21 @@ try {
     Assert-Equal 'UNKNOWN' $result.verdict 'Facts from a reader that failed to close cannot make the installation READY.'
     Assert-True (@($result.unknowns) -contains 'system-hive-unreadable') 'The close failure is reported as an unknown.'
     Write-Host 'PASS: a SYSTEM reader close failure makes the assessment UNKNOWN.'
+
+    # Select\Current must name a control set that exists: 0 or a missing set is unknown, never missing services.
+    ForEach ($current in 0, 2) {
+        $script:current = [uint32]$current
+        function Open-OfflineRegistryReader {
+            Param($Path)
+            return New-FakeHive @{ 'Select|Current' = $script:current; 'ControlSet001\Services\netvsc|Start' = [uint32]3 }
+        }
+        $result = Get-ManaOfflineAssessment -WindowsRoot $assessRoot
+        Assert-True (-not $result.systemHiveRead) "Select\Current=$current must not count as a read SYSTEM hive."
+        Assert-Equal 'UNKNOWN' $result.verdict "Select\Current=$current makes the assessment UNKNOWN."
+        Assert-True (@($result.problems) -notcontains 'synthetic-nic-driver-missing') "Select\Current=$current must not be reported as a missing netvsc."
+        Assert-True (@($result.readWarnings | Where-Object { $_ -match 'Select\\Current' }).Count -eq 1) 'The invalid selection is named in the warning.'
+    }
+    Write-Host 'PASS: Select\Current=0 or a missing control set makes the assessment UNKNOWN.'
 }
 finally {
     Remove-Item Function:\Get-OfflineDriverPackage, Function:\Open-OfflineRegistryReader, Function:\Resolve-ManaServiceBinaryPath -ErrorAction SilentlyContinue

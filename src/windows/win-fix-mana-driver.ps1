@@ -272,6 +272,24 @@ function Test-ManaConfigFlagsChange {
     return $true
 }
 
+function Get-ManaRollbackRegistryChange {
+    # The registry changes that undo the manifest's registryChanges. When Repair set the reinstall bit, Plug and Play
+    # clears it once it has used it at boot, so the value then reads "after" without that bit; that state is accepted
+    # too (alternateFrom), so a disabled bit Repair cleared in the same change is still restored. A value that already
+    # holds the original is accepted by Set-OfflineRegistryDword -AcceptTarget; any other value is a conflict.
+    Param([AllowEmptyCollection()][object[]]$RegistryChanges = @())
+
+    ForEach ($change in @($RegistryChanges | Where-Object { $_ })) {
+        $before = [int]$change.before
+        $after = [int]$change.after
+        $alternate = $null
+        if ("$($change.name)" -eq 'ConfigFlags' -and ($after -band $reinstallFlag) -and -not ($before -band $reinstallFlag)) {
+            $alternate = $after -band (-bnot $reinstallFlag)
+        }
+        [pscustomobject]@{ key = $change.key; name = $change.name; from = $after; alternateFrom = $alternate; to = $before; optional = $false }
+    }
+}
+
 function Resolve-ManaDriverRemoval {
     # The published names Rollback may remove: each recorded package that is still present with the INF and version
     # Repair added. A name now used by another driver, or by another MANA INF or version, stops Rollback before any
@@ -339,7 +357,8 @@ function Set-OfflineRegistryDword {
     # required change whose value differs stops everything before the first write; an Optional change whose value
     # differs is skipped and returned in Skipped. A failure after the first write does not throw: every value written
     # is in Applied, including one whose read-back failed, and the failure is in Error, so the caller can record
-    # what Rollback must undo before it stops. -AcceptTarget (Rollback) also accepts a value that already holds its
+    # what Rollback must undo before it stops. A change may also carry alternateFrom, a second value it accepts as
+    # current (a reinstall bit Plug and Play has used). -AcceptTarget (Rollback) also accepts a value that already holds its
     # target, returned in AlreadyDone, so a Rollback can be run again after a partial failure; Repair keeps the strict
     # check.
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
@@ -370,8 +389,10 @@ function Set-OfflineRegistryDword {
             if ((Get-OfflineHiveKeyState -HiveKey $path) -ne 'Present') { throw "The offline key '$path' is not present. No changes were made." }
             $current = (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).$($change.name)
             if ($null -eq $current) { $current = 0 }
-            if ([int]$current -ne [int]$change.from) {
-                if ($AcceptTarget -and [int]$current -eq [int]$change.to) { $done += $change; continue }
+            if ($AcceptTarget -and [int]$current -eq [int]$change.to) { $done += $change; continue }
+            $expected = ([int]$current -eq [int]$change.from) -or
+                ($null -ne $change.PSObject.Properties['alternateFrom'] -and $null -ne $change.alternateFrom -and [int]$current -eq [int]$change.alternateFrom)
+            if (-not $expected) {
                 if ($change.optional) { $skipped += $change; continue }
                 throw "$($change.key)\$($change.name) is $current, expected $($change.from). No changes were made."
             }
@@ -461,15 +482,11 @@ try {
         $present = Get-OfflineManaDriverEntry -ImageRoot $imageRoot
         $imageDrivers = @(Get-WindowsDriver -Path $imageRoot -ErrorAction Stop | ForEach-Object { "$($_.Driver)" })
         $toRemove = @(Resolve-ManaDriverRemoval -AddedDrivers @($manifest.addedDrivers) -Present $present -ImageDriverNames $imageDrivers)
-        # A reinstall flag the guest already used at boot has been cleared by Plug and Play; there is nothing to undo.
-        $registryChanges = @($manifest.registryChanges | ForEach-Object {
-                [pscustomobject]@{ key = $_.key; name = $_.name; from = [int]$_.after; to = [int]$_.before; optional = ($_.name -eq 'ConfigFlags') }
-            })
+        $registryChanges = @(Get-ManaRollbackRegistryChange -RegistryChanges @($manifest.registryChanges))
         if ($registryChanges.Count) {
             $result = Set-OfflineRegistryDword -Changes $registryChanges -ControlSet "$($manifest.controlSet)" -AcceptTarget
             ForEach ($change in @($result.Applied)) { Log-Output "Restored $($manifest.controlSet)\$($change.key)\$($change.name) to $($change.to)." }
             ForEach ($change in @($result.AlreadyDone)) { Log-Output "$($manifest.controlSet)\$($change.key)\$($change.name) already holds its original value $($change.to)." }
-            ForEach ($change in @($result.Skipped)) { Log-Warning "Left $($change.key)\$($change.name) unchanged: it no longer holds the value Repair wrote (Plug and Play has already used the reinstall flag)." }
             if ($result.Error) { throw "Rollback stopped: $($result.Error). The driver packages were not removed." }
         }
         ForEach ($name in $toRemove) {

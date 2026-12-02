@@ -434,7 +434,11 @@ function Get-ManaOfflineAssessment {
         try {
             $current = $system.ReadDword('Select', 'Current')
             if ($null -eq $current) { throw 'Select\Current is missing from the SYSTEM hive.' }
+            # Windows boots ControlSet001..999. Current=0 or a set that is not in the hive is not a selection this
+            # check can read, so the SYSTEM facts are unknown rather than read as missing services.
+            if ([int64]$current -lt 1 -or [int64]$current -gt 999) { throw "Select\Current is $current, not a control set number (1-999)." }
             $controlSet = 'ControlSet{0:D3}' -f $current
+            if ($null -eq $system.GetSubKeyNames($controlSet)) { throw "Select\Current names $controlSet, which is not in the SYSTEM hive." }
             $finding.controlSet = $controlSet
             $finding.architecture = $system.ReadString("$controlSet\Control\Session Manager\Environment", 'PROCESSOR_ARCHITECTURE')
             $finding.netvsc = Get-OfflineServiceState -Reader $system -ControlSet $controlSet -ServiceName 'netvsc' -WindowsRoot $WindowsRoot

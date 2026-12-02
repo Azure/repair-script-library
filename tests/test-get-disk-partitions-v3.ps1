@@ -99,12 +99,18 @@ $script:onlineSticks = $true
 $osDisk | Add-Member -NotePropertyName Guid -NotePropertyValue '{os-copy}'
 $osDisk | Add-Member -NotePropertyName OfflineReason -NotePropertyValue ''
 $resourceDisk | Add-Member -NotePropertyName Guid -NotePropertyValue '{resource}'
+ForEach ($d in $osDisk, $resourceDisk) {
+    $d | Add-Member -NotePropertyName PartitionStyle -NotePropertyValue 'GPT'
+    $d | Add-Member -NotePropertyName Signature -NotePropertyValue $null
+}
 
 function Reset-OfflineOsDisk {
     $osDisk.IsOffline = $true
     $osDisk.IsReadOnly = $false
     $osDisk.Guid = '{os-copy}'
     $osDisk.OfflineReason = ''
+    $osDisk.PartitionStyle = 'GPT'; $osDisk.Signature = $null
+    $resourceDisk.PartitionStyle = 'GPT'; $resourceDisk.Signature = $null
     $script:setDiskCalls = @()
     $global:DiskPartitionsV3ReadOnlyChanges = @()
 }
@@ -130,15 +136,33 @@ if ($failed.Count -or -not $osDisk.IsOffline -or $osDisk.IsReadOnly) { throw 'Re
 if (@($global:DiskPartitionsV3ReadOnlyChanges).Count) { throw 'Restore: the change list must be cleared.' }
 Write-Host 'PASS: Restore-Disk-Partitions-v3 returns the disk offline first, then clears read-only.'
 
-foreach ($collision in @('reason', 'same-id')) {
+foreach ($collision in @('reason', 'same-id', 'same-mbr-signature')) {
     Reset-OfflineOsDisk
-    if ($collision -eq 'reason') { $osDisk.OfflineReason = 'Collision' } else { $osDisk.Guid = '{resource}' }
+    if ($collision -eq 'reason') { $osDisk.OfflineReason = 'Collision' }
+    elseif ($collision -eq 'same-id') { $osDisk.Guid = '{resource}' }
+    else {
+        # Generation 1 copy: MBR, no GUID, same signature as a repair VM disk, OfflineReason still Policy.
+        $osDisk.Guid = ''; $osDisk.OfflineReason = 'Policy'
+        $osDisk.PartitionStyle = 'MBR'; $osDisk.Signature = [uint32]0x1A2B3C4D
+        $resourceDisk.PartitionStyle = 'MBR'; $resourceDisk.Signature = [uint32]0x1A2B3C4D
+    }
     $result = @(Get-Disk-Partitions-v3 -DriveLetterTimeoutSeconds 0 -ReadOnly 3>$null)
     if ($result.Count -ne 0 -or $script:setDiskCalls.Count -ne 0) {
         throw "ReadOnly ($collision): a disk-ID collision must be skipped without any Set-Disk call; calls were '$($script:setDiskCalls -join ',')'."
     }
 }
-Write-Host 'PASS: -ReadOnly leaves a disk with a disk-ID collision untouched (OfflineReason and matching GUID).'
+Write-Host 'PASS: -ReadOnly leaves a disk with a disk-ID collision untouched (OfflineReason, matching GUID, matching MBR signature).'
+
+Reset-OfflineOsDisk
+$osDisk.Guid = ''; $osDisk.OfflineReason = 'Policy'
+$osDisk.PartitionStyle = 'MBR'; $osDisk.Signature = [uint32]0x1A2B3C4D
+$resourceDisk.PartitionStyle = 'MBR'; $resourceDisk.Signature = [uint32]0x55AA0001
+$result = @(Get-Disk-Partitions-v3 -DriveLetterTimeoutSeconds 0 -ReadOnly)
+if ($result.Count -ne 1 -or ($script:setDiskCalls -join ',') -ne 'disk2:IsReadOnly=True,disk2:IsOffline=False') {
+    throw "ReadOnly: an MBR disk with its own signature must still be read; calls were '$($script:setDiskCalls -join ',')'."
+}
+[void](Restore-Disk-Partitions-v3)
+Write-Host 'PASS: -ReadOnly still reads an MBR disk whose signature is unique.'
 
 Reset-OfflineOsDisk
 $script:onlineSticks = $false
