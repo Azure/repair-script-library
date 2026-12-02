@@ -684,6 +684,80 @@ mkdir -p "$R/lib/modules/5.4.0-1109-azure/kernel/drivers/net/hyperv"
 grub_prepend "$R" 'set default="0"' 'menuentry "Ubuntu" {' '	linux	/boot/vmlinuz-5.4.0-1109-azure root=UUID=0000 ro' '}'
 run_case first-entry-older "$L" '"verdict":"UNKNOWN"' 'boot-default-kernel-not-newest;' '"bootDefaultKernel":"5.4.0-1109-azure"'
 
+# --- PR #182 review (haagha) --------------------------------------------------------------------------
+# Builds an EL8-style UEFI disk: p1 EFI system partition (FAT), p2 /boot, p3 root. Sets L, R (root), B (/boot), E (ESP)
+# mounted for the caller to populate.
+new_uefi_image() {   # $1=name
+    img="$WORK/$1.img"; truncate -s 480M "$img"
+    printf 'label: gpt\n,64M,U\n,100M,L\n,,L\n' | sfdisk -q "$img" >/dev/null
+    L=$(losetup -fP --show "$img"); udevadm settle 2>/dev/null || true
+    mkfs.vfat -n EFI "${L}p1" >/dev/null; mkfs.ext4 -q -F "${L}p2"; mkfs.ext4 -q -F "${L}p3"
+    udevadm trigger "${L}p1" "${L}p2" "${L}p3" 2>/dev/null; udevadm settle 2>/dev/null || true
+    R="$WORK/$1.mnt"; B="$WORK/$1-boot.mnt"; E="$WORK/$1-efi.mnt"; mkdir -p "$R" "$B" "$E"
+    mount "${L}p3" "$R"; mount "${L}p2" "$B"; mount "${L}p1" "$E"
+    mkdir -p "$R/etc/modprobe.d" "$R/etc/default"; printf 'ID=almalinux\nVERSION_ID="8.10"\n' > "$R/etc/os-release"
+    printf 'UUID=%s / ext4 defaults 0 1\nUUID=%s /boot ext4 defaults 0 2\nUUID=%s /boot/efi vfat umask=077 0 2\n' \
+        "$(blkid -s UUID -o value "${L}p3")" "$(blkid -s UUID -o value "${L}p2")" "$(blkid -s UUID -o value "${L}p1")" > "$R/etc/fstab"
+}
+
+# EL8 UEFI: grub.cfg and grubenv are on the EFI partition, and /boot/grub2/grubenv links to them. The EFI partition is
+# mounted read-only, so kernelopts resolves and the blacklist in it is found (it was UNKNOWN before).
+new_uefi_image efi-grub-el8
+kernel "$R" 4.18.0-553.el8_10.x86_64 module module yes; rm -rf "$R/boot/grub"
+mkdir -p "$B/loader/entries" "$B/grub2" "$E/EFI/almalinux"
+printf 'title AlmaLinux\nversion 4.18.0-553.el8_10.x86_64\nlinux /vmlinuz-4.18.0-553.el8_10.x86_64\noptions $kernelopts $tuned_params\n' > "$B/loader/entries/abc-4.18.0-553.el8_10.x86_64.conf"
+printf 'set pager=1\nif [ -f ${config_directory}/grubenv ]; then\n  load_env -f ${config_directory}/grubenv\nelif [ -s $prefix/grubenv ]; then\n  load_env\nfi\nif [ "${next_entry}" ] ; then\n   set default="${next_entry}"\nelse\n   set default="${saved_entry}"\nfi\nset tuned_params=""\nblscfg\n' > "$E/EFI/almalinux/grub.cfg"
+printf '# GRUB Environment Block\nsaved_entry=abc-4.18.0-553.el8_10.x86_64\nkernelopts=root=UUID=0000 ro console=ttyS0 module_blacklist=hv_netvsc\n' > "$E/EFI/almalinux/grubenv"
+ln -s ../efi/EFI/almalinux/grubenv "$B/grub2/grubenv"
+umount "$B" "$E"
+run_case efi-grub-el8 "$L" '"verdict":"NOT_READY"' 'synthetic-driver-disabled;' '"kernelCommandLine":"established"' '"efiMountMode":"read-only"' '"bootDefaultStatus":"newest"'
+
+# The same layout healthy is READY, not UNKNOWN.
+new_uefi_image efi-grub-el8-ready
+kernel "$R" 4.18.0-553.el8_10.x86_64 module module yes; rm -rf "$R/boot/grub"
+mkdir -p "$B/loader/entries" "$B/grub2" "$E/EFI/almalinux"
+printf 'linux /vmlinuz-4.18.0-553.el8_10.x86_64\noptions $kernelopts $tuned_params\n' > "$B/loader/entries/abc-4.18.0-553.el8_10.x86_64.conf"
+printf 'load_env -f ${config_directory}/grubenv\nset default="${saved_entry}"\nset tuned_params=""\nblscfg\n' > "$E/EFI/almalinux/grub.cfg"
+printf 'saved_entry=abc-4.18.0-553.el8_10.x86_64\nkernelopts=root=UUID=0000 ro console=ttyS0\n' > "$E/EFI/almalinux/grubenv"
+ln -s ../efi/EFI/almalinux/grubenv "$B/grub2/grubenv"
+umount "$B" "$E"
+run_case efi-grub-el8-ready "$L" '"verdict":"READY"' '"kernelCommandLine":"established"' '"efiMountMode":"read-only"'
+
+# EL9 / Ubuntu: the EFI grub.cfg is a stub that hands over with configfile; it is ignored, so a variable it sets does
+# not compete with the real /boot/grub2/grub.cfg.
+new_uefi_image efi-stub-ignored
+kernel "$R" 5.14.0-427.el9.x86_64 module module yes; rm -rf "$R/boot/grub"
+mkdir -p "$B/loader/entries" "$B/grub2" "$E/EFI/almalinux"
+printf 'linux /vmlinuz-5.14.0-427.el9.x86_64\noptions $kernelopts\n' > "$B/loader/entries/abc-5.14.0-427.el9.x86_64.conf"
+printf 'set kernelopts="root=UUID=0000 ro"\nset default="${saved_entry}"\nblscfg\n' > "$B/grub2/grub.cfg"
+printf 'saved_entry=abc-5.14.0-427.el9.x86_64\n' > "$B/grub2/grubenv"
+printf 'search --no-floppy --fs-uuid --set=dev 0000\nset prefix=($dev)/grub2\nset kernelopts="module_blacklist=mana"\nexport $prefix\nconfigfile $prefix/grub.cfg\n' > "$E/EFI/almalinux/grub.cfg"
+umount "$B" "$E"
+run_case efi-stub-ignored "$L" '"verdict":"READY"' '"kernelCommandLine":"established"'
+
+# A debug kernel (<version>+debug) is not the assessed kernel and its boot entry is not the normal kernel's: its
+# blacklist does not count, and the normal kernel saved as default is the newest.
+img="$WORK/debug-kernel.img"
+L=$(new_image debug-kernel ext4); R="$WORK/debug-kernel.mnt"
+kernel "$R" 5.14.0-427.el9.x86_64 module module yes
+kernel "$R" 5.14.0-427.el9.x86_64+debug module module yes
+rm -rf "$R/boot/grub"; mkdir -p "$R/boot/loader/entries" "$R/boot/grub2"
+printf 'linux /vmlinuz-5.14.0-427.el9.x86_64\noptions root=UUID=0000 ro\n' > "$R/boot/loader/entries/abc-5.14.0-427.el9.x86_64.conf"
+printf 'linux /vmlinuz-5.14.0-427.el9.x86_64+debug\noptions root=UUID=0000 ro module_blacklist=mana\n' > "$R/boot/loader/entries/abc-5.14.0-427.el9.x86_64+debug.conf"
+printf 'set default="${saved_entry}"\nblscfg\n' > "$R/boot/grub2/grub.cfg"
+printf 'saved_entry=abc-5.14.0-427.el9.x86_64\n' > "$R/boot/grub2/grubenv"
+run_case debug-kernel "$L" '"verdict":"READY"' '"newestKernel":"5.14.0-427.el9.x86_64"' '"bootDefaultStatus":"newest"' '"kernelCommandLineEntries":"selected"'
+
+# A saved default naming the debug kernel is matched exactly: it is another kernel, not the normal one.
+L=$(new_image debug-kernel-default ext4); R="$WORK/debug-kernel-default.mnt"
+kernel "$R" 5.14.0-427.el9.x86_64 module module yes
+kernel "$R" 5.14.0-427.el9.x86_64+debug module module yes
+rm -rf "$R/boot/grub"; mkdir -p "$R/boot/loader/entries" "$R/boot/grub2"
+printf 'linux /vmlinuz-5.14.0-427.el9.x86_64\noptions root=UUID=0000 ro\n' > "$R/boot/loader/entries/abc-5.14.0-427.el9.x86_64.conf"
+printf 'set default="${saved_entry}"\nblscfg\n' > "$R/boot/grub2/grub.cfg"
+printf 'saved_entry=abc-5.14.0-427.el9.x86_64+debug\n' > "$R/boot/grub2/grubenv"
+run_case debug-kernel-default "$L" '"verdict":"UNKNOWN"' 'boot-default-kernel-not-newest;' '"bootDefaultKernel":"5.14.0-427.el9.x86_64+debug"'
+
 rm -rf "$WORK"
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

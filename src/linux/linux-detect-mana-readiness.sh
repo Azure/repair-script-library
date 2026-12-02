@@ -73,6 +73,7 @@ Log-Output "START: Running script linux-detect-mana-readiness (read-only)"
 Log-Output "Evidence directory: $EVIDENCE_DIR"
 
 cleanup() {
+    release_efi_mount
     release_boot_mount
     release_mount
     rmdir "$MOUNT_POINT" 2>/dev/null || true
@@ -209,6 +210,12 @@ mount_read_only() {
 # lives there rather than under the root filesystem.
 guest_to_host() {
     local p="${1:-/}"
+    if [ -n "${EFI_MOUNT:-}" ]; then
+        case "$p" in
+            /boot/efi) printf '%s\n' "$EFI_MOUNT"; return ;;
+            /boot/efi/*) printf '%s%s\n' "$EFI_MOUNT" "${p#/boot/efi}"; return ;;
+        esac
+    fi
     if [ -n "${BOOT_MOUNT:-}" ]; then
         case "$p" in
             /boot) printf '%s\n' "$BOOT_MOUNT"; return ;;
@@ -286,6 +293,49 @@ mount_boot_read_only() {
         return 1
     fi
     BOOT_MOUNT_MODE="no-replay"
+}
+
+# The EFI system partition. On RHEL-family 8 UEFI systems (and others) the real grub.cfg and grubenv live there
+# (/boot/efi/EFI/<vendor>/), and /boot/grub2/grubenv is a link to it. It is FAT, which has no journal, so it is
+# write-protected and mounted plain read-only, the same way as /boot.
+EFI_MOUNT=""
+EFI_PROTECTED=""
+EFI_MOUNT_MODE="none"
+
+release_efi_mount() {
+    if [ -n "$EFI_MOUNT" ]; then
+        if mountpoint -q "$EFI_MOUNT" 2>/dev/null; then
+            umount "$EFI_MOUNT" 2>/dev/null || umount -l "$EFI_MOUNT" 2>/dev/null || true
+        fi
+        rmdir "$EFI_MOUNT" 2>/dev/null || true
+        EFI_MOUNT=""
+    fi
+    if [ -n "$EFI_PROTECTED" ]; then
+        blockdev --setrw "$EFI_PROTECTED" 2>/dev/null || true
+        EFI_PROTECTED=""
+    fi
+}
+
+mount_efi_read_only() {
+    local part="$1" was_ro
+    [ "$(blkid -s TYPE -o value "$part" 2>/dev/null || echo "")" = "vfat" ] || return 1
+    # A partition already mounted on this machine is left alone: changing its write state would disturb that mount.
+    if findmnt -rn -S "$part" >/dev/null 2>&1; then
+        return 1
+    fi
+    was_ro=$(blockdev --getro "$part" 2>/dev/null || echo "unknown")
+    if [ "$was_ro" = "0" ]; then
+        blockdev --setro "$part" 2>/dev/null || return 1
+        EFI_PROTECTED="$part"
+    elif [ "$was_ro" != "1" ]; then
+        return 1
+    fi
+    EFI_MOUNT=$(mktemp -d "/tmp/mana-detect-boot-efi-${TIMESTAMP}.XXXXXX" 2>/dev/null) || { EFI_MOUNT=""; release_efi_mount; return 1; }
+    if ! mount -t vfat -o ro "$part" "$EFI_MOUNT" 2>/dev/null; then
+        release_efi_mount
+        return 1
+    fi
+    EFI_MOUNT_MODE="read-only"
 }
 
 # Prints the repair-VM path of $1, a path relative to the guest's /boot. Symlinks are followed inside the guest,
@@ -503,7 +553,10 @@ MODULES_ROOT=$(resolve_in_root /lib/modules || echo "")
 [ -d "$MODULES_ROOT" ] || MODULES_ROOT=$(resolve_in_root /usr/lib/modules || echo "")
 
 KERNELS=$(find "$MODULES_ROOT" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort -V || true)
-NEWEST_KERNEL=$(printf '%s\n' "$KERNELS" | grep -v '^$' | tail -n1 || true)
+# A RHEL-family debug kernel (<version>+debug) sorts after its normal kernel but is never made the default, so it is
+# not the kernel assessed unless it is the only one installed.
+NEWEST_KERNEL=$(printf '%s\n' "$KERNELS" | grep -v '^$' | grep -v '+debug$' | tail -n1 || true)
+[ -n "$NEWEST_KERNEL" ] || NEWEST_KERNEL=$(printf '%s\n' "$KERNELS" | grep -v '^$' | tail -n1 || true)
 KERNELS_JSON=""
 NEWEST_MANA="unknown"
 NEWEST_NETVSC="unknown"
@@ -614,6 +667,38 @@ if [ -n "$BOOT_SPEC" ]; then
     done
 fi
 
+# The EFI system partition: from the /boot/efi line in fstab, or else the single EFI-type partition on the disk.
+EFI_SPEC=""
+[ -f "$FSTAB" ] && EFI_SPEC=$(awk '$1 !~ /^#/ && $2 == "/boot/efi" { print $1; exit }' "$FSTAB" 2>/dev/null || echo "")
+os_disk=$(lsblk -ndo PKNAME "$OS_PARTITION" 2>/dev/null | head -n1 || echo "")
+EFI_PART=""
+efi_candidates=0
+for p in $(lsblk -ln -o NAME,TYPE "/dev/$os_disk" 2>/dev/null | awk '$2=="part"{print "/dev/"$1}'); do
+    [ "$p" = "$OS_PARTITION" ] && continue
+    if [ -n "$EFI_SPEC" ]; then
+        case "$EFI_SPEC" in
+            UUID=*|/dev/disk/by-uuid/*) [ "$(blkid -s UUID -o value "$p" 2>/dev/null)" = "${EFI_SPEC##*[=/]}" ] && { EFI_PART="$p"; break; } ;;
+            LABEL=*|/dev/disk/by-label/*) [ "$(blkid -s LABEL -o value "$p" 2>/dev/null)" = "${EFI_SPEC##*[=/]}" ] && { EFI_PART="$p"; break; } ;;
+            PARTUUID=*|/dev/disk/by-partuuid/*) [ "$(blkid -s PARTUUID -o value "$p" 2>/dev/null)" = "${EFI_SPEC##*[=/]}" ] && { EFI_PART="$p"; break; } ;;
+        esac
+    elif [ "$(lsblk -ndo PARTTYPE "$p" 2>/dev/null | tr '[:upper:]' '[:lower:]')" = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]; then
+        efi_candidates=$((efi_candidates + 1))
+        EFI_PART="$p"
+    fi
+done
+[ -z "$EFI_SPEC" ] && [ "$efi_candidates" -gt 1 ] && EFI_PART=""
+if [ -n "$EFI_PART" ]; then
+    if mount_efi_read_only "$EFI_PART"; then
+        Log-Output "Mounted the EFI system partition $EFI_PART read-only."
+    else
+        EFI_MOUNT_MODE="not-mounted"
+        Log-Warning "Could not mount the EFI system partition $EFI_PART read-only; GRUB settings kept there could not be read."
+    fi
+elif [ -n "$EFI_SPEC" ]; then
+    EFI_MOUNT_MODE="not-found"
+    Log-Warning "fstab names an EFI system partition ($EFI_SPEC) that is not on the attached disk; GRUB settings kept there could not be read."
+fi
+
 BOOT_ARGS_SOURCES=""
 BOOT_ENTRY_FOUND="false"
 BOOT_ARGS_UNRESOLVED=""
@@ -639,10 +724,24 @@ for cfg in grub/grub.cfg grub2/grub.cfg; do
     [ -f "$file" ] && GRUB_CFG_FILES="${GRUB_CFG_FILES}${file}"$'\n'
 done
 GRUBENV=""
-for env in grub2/grubenv grub/grubenv; do
-    file=$(boot_path "$env" || echo "")
-    if [ -f "$file" ]; then GRUBENV="$file"; break; fi
-done
+# A grub.cfg on the EFI system partition is used only when it is the real configuration. Most distributions put a
+# stub there that hands over to /boot/grub*/grub.cfg with configfile; that stub defines nothing of its own. When the
+# real configuration is on the EFI partition, the grubenv beside it is the one GRUB loads.
+while IFS=$'\t' read -r guest cfg; do
+    [ -n "$cfg" ] || continue
+    grep -qE '^[[:space:]]*configfile[[:space:]]' "$cfg" 2>/dev/null && continue
+    GRUB_CFG_FILES="${GRUB_CFG_FILES}${cfg}"$'\n'
+    if [ -z "$GRUBENV" ]; then
+        env_file=$(resolve_in_root "${guest%/grub.cfg}/grubenv" || echo "")
+        [ -f "$env_file" ] && GRUBENV="$env_file"
+    fi
+done < <(efi_dir=$(resolve_in_root /boot/efi/EFI || echo ""); [ -d "$efi_dir" ] && for vendor_dir in "$efi_dir"/*/; do guest_files "/boot/efi/EFI/$(basename "$vendor_dir")" grub.cfg; done)
+if [ -z "$GRUBENV" ]; then
+    for env in grub2/grubenv grub/grubenv; do
+        file=$(boot_path "$env" || echo "")
+        if [ -f "$file" ]; then GRUBENV="$file"; break; fi
+    done
+fi
 
 # GRUB_ENV_AWK runs a generated grub.cfg symbolically, without executing it, and prints every variable it can define as
 # "name<TAB>status<TAB>values" with the possible values separated by \034. Status 0 is one value, 3 several, 2 unknown.
@@ -992,13 +1091,13 @@ if [ "$BOOT_MOUNT_MODE" != "not-mounted" ] && [ -n "$NEWEST_KERNEL" ]; then
             [ -n "$index" ] || continue
             first=0; [ "$index" = "1" ] && first=1
             add_boot_entry "$guest" "$args" "" "$first"
-        done < <(K="vmlinuz-$NEWEST_KERNEL" awk '$1 ~ /^linux(efi|16)?$/ { n++; if (index($2, ENVIRON["K"])) { $1 = ""; $2 = ""; print n "\t" $0 } }' "$file" 2>/dev/null || true)
+        done < <(K="vmlinuz-$NEWEST_KERNEL" awk '$1 ~ /^linux(efi|16)?$/ { n++; c = split($2, p, "/"); if (p[c] == ENVIRON["K"]) { $1 = ""; $2 = ""; print n "\t" $0 } }' "$file" 2>/dev/null || true)
     done <<EOF
 $GRUB_CFG_FILES
 EOF
     while IFS=$'\t' read -r guest entry; do
         [ -n "$entry" ] || continue
-        K="$NEWEST_KERNEL" awk '$1 == "linux" && index($2, ENVIRON["K"]) { found = 1 } END { exit !found }' "$entry" 2>/dev/null || continue
+        K="vmlinuz-$NEWEST_KERNEL" awk '$1 == "linux" { c = split($2, p, "/"); if (p[c] == ENVIRON["K"]) found = 1 } END { exit !found }' "$entry" 2>/dev/null || continue
         options=$(sed -n 's/^options[[:space:]]\{1,\}//p' "$entry" 2>/dev/null | head -n1 || echo "")
         id=$(basename "$guest"); id="${id%.conf}"
         add_boot_entry "$guest" "$options" "$id" 0
@@ -1044,22 +1143,38 @@ done < <(cmdline_blocks "$PENDING_ARGS")
 # first menu entry, whose kernel is FIRST_ENTRY_KERNEL; with $2=pending it is the entry the next grub-mkconfig writes
 # first, which is the newest kernel.
 classify_boot_target() {
-    local target="$1" kernel
+    local target="$1" kernel best=""
     [ -n "$NEWEST_KERNEL" ] || { echo newest; return; }
     case "$target" in
         ''|0)
             [ "${2:-}" = "pending" ] && { echo newest; return; }
             [ -n "$FIRST_ENTRY_KERNEL" ] || { echo unknown; return; }
             target="vmlinuz-$FIRST_ENTRY_KERNEL"
-            [ "$FIRST_ENTRY_KERNEL" = "$NEWEST_KERNEL" ] && { echo newest; return; }
             ;;
-        *"$NEWEST_KERNEL"*) echo newest; return ;;
     esac
+    # The kernel the target names, matched as a whole version: 5.14.0-427.el9.x86_64 does not match inside
+    # 5.14.0-427.el9.x86_64+debug. When several installed versions match, the longest one is the one named.
     for kernel in $KERNELS; do
-        [ "$kernel" = "$NEWEST_KERNEL" ] && continue
-        case "$target" in *"$kernel"*) echo "older $kernel"; return ;; esac
+        if names_kernel "$target" "$kernel" && [ "${#kernel}" -gt "${#best}" ]; then best="$kernel"; fi
     done
-    echo unknown
+    if [ -z "$best" ]; then echo unknown
+    elif [ "$best" = "$NEWEST_KERNEL" ]; then echo newest
+    else echo "older $best"; fi
+}
+
+# True when $1 contains kernel version $2 bounded on both sides by a character that cannot be part of a version.
+names_kernel() {
+    local text="$1" kernel="$2" before after next
+    while [[ "$text" == *"$kernel"* ]]; do
+        before="${text%%"$kernel"*}"
+        after="${text#*"$kernel"}"
+        if [[ ! "${before: -1}" =~ [A-Za-z0-9._+~] ]] && [[ ! "${after:0:1}" =~ [A-Za-z0-9._+~] ]]; then return 0; fi
+        # Keep the character before the next occurrence, so its left boundary is checked too.
+        next="${kernel: -1}${after}"
+        [ "$next" != "$text" ] || break
+        text="$next"
+    done
+    return 1
 }
 
 # Replaces $saved_entry / ${saved_entry} style references in $1 with their grubenv or grub.cfg values.
@@ -1301,7 +1416,7 @@ $PINNED_FILES
 EOF
 
 cat > "$EVIDENCE_DIR/evidence.json" <<EOF
-{"schemaVersion":"1.0","scenario":"mana-readiness","producedBy":"linux-detect-mana-readiness","producedAtUtc":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","verdict":"$VERDICT","problems":"$PROBLEMS","riskIndicators":"$RISK_INDICATORS","unknowns":"$UNKNOWNS","os":{"family":"linux","distro":"$(json_escape "$DISTRO_ID")","version":"$(json_escape "$DISTRO_VER")"},"guest":{"osPartition":"$(json_escape "$OS_PARTITION")","mountMode":"$MOUNT_MODE","newestKernel":"$(json_escape "$NEWEST_KERNEL")","newestKernelMana":"$NEWEST_MANA","newestKernelHvNetvsc":"$NEWEST_NETVSC","anyKernelHasMana":$ANY_KERNEL_MANA,"kernels":[${KERNELS_JSON}],"manaDisabledByRule":$MANA_DISABLED,"hvNetvscDisabledByRule":$NETVSC_DISABLED,"manaRule":"$MANA_RULE","hvNetvscRule":"$NETVSC_RULE","ruleEvidence":"$(json_escape "$RULE_EVIDENCE")","kernelCommandLine":"$BOOT_ARGS_STATUS","kernelCommandLineSources":"$(json_escape "$BOOT_ARGS_SOURCES")","bootDefaultKernel":"$(json_escape "$BOOT_DEFAULT_KERNEL")","bootMountMode":"$BOOT_MOUNT_MODE","kernelCommandLineUnresolved":"$(json_escape "$BOOT_ARGS_UNRESOLVED")","kernelCommandLineEntries":"$BOOT_ENTRY_STATUS","pendingBootConfigSources":"$(json_escape "$GRUB_DEFAULT_SOURCES")","bootDefaultStatus":"$BOOT_DEFAULT_STATUS","bootDefaultSource":"$(json_escape "$BOOT_DEFAULT_SOURCE")","pendingBootDefault":"$(json_escape "$PENDING_BOOT_DEFAULT")","vfPinnedConfigFiles":[${PINNED_JSON}],"initramfsHasMana":"$INITRAMFS_HAS_MANA","initramfsCheckMethod":"$INITRAMFS_METHOD"},"evidencePath":"$(json_escape "$EVIDENCE_DIR")"}
+{"schemaVersion":"1.0","scenario":"mana-readiness","producedBy":"linux-detect-mana-readiness","producedAtUtc":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","verdict":"$VERDICT","problems":"$PROBLEMS","riskIndicators":"$RISK_INDICATORS","unknowns":"$UNKNOWNS","os":{"family":"linux","distro":"$(json_escape "$DISTRO_ID")","version":"$(json_escape "$DISTRO_VER")"},"guest":{"osPartition":"$(json_escape "$OS_PARTITION")","mountMode":"$MOUNT_MODE","newestKernel":"$(json_escape "$NEWEST_KERNEL")","newestKernelMana":"$NEWEST_MANA","newestKernelHvNetvsc":"$NEWEST_NETVSC","anyKernelHasMana":$ANY_KERNEL_MANA,"kernels":[${KERNELS_JSON}],"manaDisabledByRule":$MANA_DISABLED,"hvNetvscDisabledByRule":$NETVSC_DISABLED,"manaRule":"$MANA_RULE","hvNetvscRule":"$NETVSC_RULE","ruleEvidence":"$(json_escape "$RULE_EVIDENCE")","kernelCommandLine":"$BOOT_ARGS_STATUS","kernelCommandLineSources":"$(json_escape "$BOOT_ARGS_SOURCES")","bootDefaultKernel":"$(json_escape "$BOOT_DEFAULT_KERNEL")","bootMountMode":"$BOOT_MOUNT_MODE","efiMountMode":"$EFI_MOUNT_MODE","kernelCommandLineUnresolved":"$(json_escape "$BOOT_ARGS_UNRESOLVED")","kernelCommandLineEntries":"$BOOT_ENTRY_STATUS","pendingBootConfigSources":"$(json_escape "$GRUB_DEFAULT_SOURCES")","bootDefaultStatus":"$BOOT_DEFAULT_STATUS","bootDefaultSource":"$(json_escape "$BOOT_DEFAULT_SOURCE")","pendingBootDefault":"$(json_escape "$PENDING_BOOT_DEFAULT")","vfPinnedConfigFiles":[${PINNED_JSON}],"initramfsHasMana":"$INITRAMFS_HAS_MANA","initramfsCheckMethod":"$INITRAMFS_METHOD"},"evidencePath":"$(json_escape "$EVIDENCE_DIR")"}
 EOF
 
 Log-Output "[MANA-EVIDENCE-JSON]$(cat "$EVIDENCE_DIR/evidence.json")"
