@@ -25,6 +25,11 @@
 #     mana-ethernet-driver-missing    Ethernet driver. Repair adds the repair VM's package that provides it.
 #     mana-driver-service-missing:<s> A seen MANA device is still bound to a service whose key was deleted. Repaired
 #                                     when a staged package provides the service, by reinstalling the device.
+#     mana-device-disabled:<device>   The MANA VF or Ethernet function is disabled (CONFIGFLAG_DISABLED). Repair clears
+#                                     that bit so Plug and Play starts the device again.
+#
+#   A staged package counts only when its payload is complete (every ServiceBinary its INF declares is in the driver
+#   store), and only complete repair VM packages are added; an incomplete one is reported, never relied on.
 #
 #   Packages are added first, then the disk is reassessed and the registry changes are planned from what is
 #   actually staged: service names come from the INF files, and DISM can refuse a package (for example on a guest
@@ -36,7 +41,10 @@
 #   manifest and a .reg export of every key it changes, and verifies the result by reassessing the disk.
 #   Mode=Rollback undoes a Repair using its manifest. The manifest records the control set Repair changed, and
 #   Rollback restores that exact control set. It accepts only the changes Repair can make: Start 4 -> 3 on a MANA
-#   service and the reinstall bit on a MANA device, both verified against the attached disk.
+#   service, and setting the reinstall bit or clearing the disabled bit on a MANA device, all verified against the
+#   attached disk. A driver package is removed only if its published name still belongs to the INF and version Repair
+#   added. Rollback can be run again after a partial failure: values already restored are accepted. The manifest is
+#   UTF-8, so a non-ASCII computer name survives the round trip.
 #
 #   Problems with the synthetic network driver (netvsc) mean the VM has no network at all; they are reported
 #   but never changed by this script. An installation that cannot be fully read, an architecture mismatch, a
@@ -78,6 +86,8 @@ $demandStart = 3
 $serviceDisabled = 4
 # CONFIGFLAG_REINSTALL: Plug and Play installs the device again at the next boot.
 $reinstallFlag = 0x20
+# CONFIGFLAG_DISABLED: the device is disabled.
+$disabledFlag = 0x1
 # Windows Server 2016. Older builds have no MANA driver support.
 $minimumBuild = 14393
 $servicePattern = '^[A-Za-z0-9_.-]{1,64}$'
@@ -100,13 +110,19 @@ function Get-ManaRepairPlan {
     $outOfScope = @()
     $devices = @($Assessment.manaDevices | Where-Object { $_ })
     $flagged = @{}
-    $deviceActions = [System.Collections.Generic.List[object]]::new()
-    $addFlag = {
-        Param($device)
-        if ($flagged.ContainsKey($device.path)) { return }
-        $flagged[$device.path] = $true
-        $deviceActions.Add([pscustomobject]@{ type = 'ReinstallDevice'; device = $device.path; from = [int]$device.configFlags; to = ([int]$device.configFlags -bor $reinstallFlag) })
+    # One ConfigFlags change per device, combining every bit this repair sets or clears on it.
+    $deviceOrder = [System.Collections.Generic.List[string]]::new()
+    $flagDevice = {
+        Param($device, [int]$set, [int]$clear)
+        if (-not $flagged.ContainsKey($device.path)) {
+            $flagged[$device.path] = [pscustomobject]@{ from = [int]$device.configFlags; set = 0; clear = 0 }
+            $deviceOrder.Add($device.path)
+        }
+        $entry = $flagged[$device.path]
+        $entry.set = $entry.set -bor $set
+        $entry.clear = $entry.clear -bor $clear
     }
+    $addFlag = { Param($device) & $flagDevice $device $reinstallFlag 0 }
 
     ForEach ($unknown in @($Assessment.unknowns)) { $blockers += "assessment-incomplete:$unknown" }
 
@@ -146,7 +162,7 @@ function Get-ManaRepairPlan {
             }
         }
     }
-    $providedServices = @(@($Assessment.manaPackages) + @($incomingPackages) | ForEach-Object { $_.services })
+    $providedServices = @(@(Get-ManaUsablePackage -Packages $Assessment.manaPackages) + @($incomingPackages) | ForEach-Object { $_.services })
 
     ForEach ($problem in $problems) {
         if ($missingProblems -contains $problem) { continue }
@@ -171,6 +187,12 @@ function Get-ManaRepairPlan {
             if (-not (Test-ManaDeviceDriverStaged -DevicePath $path -Packages $incoming)) { $blockers += "no-driver-to-install:$path"; continue }
             if (-not ([int]$device.configFlags -band $reinstallFlag)) { & $addFlag $device }
         }
+        elseif ($problem -match '^mana-device-disabled:(.+)$') {
+            $path = $Matches[1]
+            $device = @($devices | Where-Object { $_.path -eq $path }) | Select-Object -First 1
+            if ($path -notmatch $devicePattern -or -not $device) { $blockers += "unexpected-device:$path"; continue }
+            & $flagDevice $device 0 $disabledFlag
+        }
         elseif ($problem -match '^mana-driver-(?:binary|service)-missing:(.+)$') {
             # Reinstalling the devices bound to the service recreates it and copies its binary from the staged package.
             $service = $Matches[1]
@@ -183,15 +205,21 @@ function Get-ManaRepairPlan {
             $outOfScope += $problem
         }
     }
-    $actions += @($deviceActions)
+    ForEach ($path in $deviceOrder) {
+        $entry = $flagged[$path]
+        $to = ($entry.from -band (-bnot $entry.clear)) -bor $entry.set
+        if ($to -eq $entry.from) { continue }
+        $type = $(if ($entry.set -band $reinstallFlag) { 'ReinstallDevice' } else { 'EnableDevice' })
+        $actions += [pscustomobject]@{ type = $type; device = $path; from = $entry.from; to = $to; enable = [bool]($entry.clear -band $disabledFlag) }
+    }
 
     return [pscustomobject]@{ actions = $actions; blockers = $blockers; outOfScope = $outOfScope }
 }
 
 function Test-ManaRollbackManifest {
     # Validates a manifest before Rollback touches anything. Returns the reasons it is unusable; empty means usable.
-    # Only the changes Repair can make are accepted: Start 4 -> 3 on a service in $Targets.services, and setting the
-    # reinstall bit in ConfigFlags on a device in $Targets.devices. $Targets lists the MANA services and devices found
+    # Only the changes Repair can make are accepted: Start 4 -> 3 on a service in $Targets.services, and on a device in
+    # $Targets.devices a ConfigFlags change that only sets the reinstall bit and/or clears the disabled bit. $Targets lists the MANA services and devices found
     # in the manifest's control set on the attached disk (see Get-ManaRollbackTarget).
     Param([Parameter(Mandatory = $true)]$Manifest, [Parameter(Mandatory = $true)]$Offline, $Targets)
 
@@ -221,14 +249,50 @@ function Test-ManaRollbackManifest {
         else {
             $device = "$($change.key)" -replace '^Enum\\', ''
             if ("$($change.name)" -ne 'ConfigFlags') { $reasons += "invalid value name '$($change.name)' for $($change.key)" }
-            elseif (($before -band $reinstallFlag) -or $after -ne ($before -bor $reinstallFlag)) { $reasons += "unexpected ConfigFlags change $before -> $after for $($change.key)" }
+            elseif (-not (Test-ManaConfigFlagsChange -Before $before -After $after)) { $reasons += "unexpected ConfigFlags change $before -> $after for $($change.key)" }
             elseif ($devices -notcontains $device) { $reasons += "$device is not a MANA device on the attached disk" }
         }
     }
     ForEach ($driver in @($Manifest.addedDrivers)) {
         if ("$($driver.publishedName)" -notmatch $publishedDriverPattern) { $reasons += "invalid published driver name '$($driver.publishedName)'" }
+        if ("$($driver.inf)" -notmatch '^mana[A-Za-z0-9_.-]*\.inf$' -or [string]::IsNullOrWhiteSpace("$($driver.version)")) {
+            $reasons += "the identity (INF and version) of $($driver.publishedName) is not recorded"
+        }
     }
     return $reasons
+}
+
+function Test-ManaConfigFlagsChange {
+    # True when ConfigFlags $Before -> $After only sets CONFIGFLAG_REINSTALL and/or clears CONFIGFLAG_DISABLED.
+    Param([int]$Before, [int]$After)
+    $changed = $Before -bxor $After
+    if ($changed -eq 0 -or ($changed -band (-bnot ($reinstallFlag -bor $disabledFlag)))) { return $false }
+    if (($changed -band $reinstallFlag) -and (($Before -band $reinstallFlag) -or -not ($After -band $reinstallFlag))) { return $false }
+    if (($changed -band $disabledFlag) -and (-not ($Before -band $disabledFlag) -or ($After -band $disabledFlag))) { return $false }
+    return $true
+}
+
+function Resolve-ManaDriverRemoval {
+    # The published names Rollback may remove: each recorded package that is still present with the INF and version
+    # Repair added. A name now used by another driver, or by another MANA INF or version, stops Rollback before any
+    # change; a name that is gone was already removed.
+    Param([AllowEmptyCollection()][object[]]$AddedDrivers = @(), [hashtable]$Present = @{}, [AllowEmptyCollection()][string[]]$ImageDriverNames = @())
+
+    $names = @()
+    ForEach ($driver in @($AddedDrivers | Where-Object { $_ })) {
+        $name = "$($driver.publishedName)".ToLowerInvariant()
+        if ($Present.ContainsKey($name)) {
+            $entry = $Present[$name]
+            if ("$($entry.inf)" -ne "$($driver.inf)" -or "$($entry.version)" -ne "$($driver.version)") {
+                throw "$name is now $($entry.inf) $($entry.version), not the $($driver.inf) $($driver.version) that Repair added. No changes were made."
+            }
+            $names += $name
+        }
+        elseif (@($ImageDriverNames | Where-Object { "$_".ToLowerInvariant() -eq $name }).Count) {
+            throw "$name is no longer a MANA driver package in the offline image. No changes were made."
+        }
+    }
+    return $names
 }
 
 function Get-ManaRollbackTarget {
@@ -275,7 +339,9 @@ function Set-OfflineRegistryDword {
     # required change whose value differs stops everything before the first write; an Optional change whose value
     # differs is skipped and returned in Skipped. A failure after the first write does not throw: every value written
     # is in Applied, including one whose read-back failed, and the failure is in Error, so the caller can record
-    # what Rollback must undo before it stops.
+    # what Rollback must undo before it stops. -AcceptTarget (Rollback) also accepts a value that already holds its
+    # target, returned in AlreadyDone, so a Rollback can be run again after a partial failure; Repair keeps the strict
+    # check.
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
         Justification = 'Changes and BackupDirectory are used inside the Invoke-WithHive script block, which PSScriptAnalyzer cannot see through.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
@@ -284,6 +350,7 @@ function Set-OfflineRegistryDword {
         [Parameter(Mandatory = $true)][object[]]$Changes,
         [Parameter(Mandatory = $true)][string]$ControlSet,
         [switch]$RequireCurrent,
+        [switch]$AcceptTarget,
         [string]$BackupDirectory
     )
 
@@ -297,12 +364,14 @@ function Set-OfflineRegistryDword {
         if ((Get-OfflineHiveKeyState -HiveKey $root) -ne 'Present') { throw "The offline control set '$ControlSet' is not present. No changes were made." }
         $apply = @()
         $skipped = @()
+        $done = @()
         ForEach ($change in $Changes) {
             $path = "$root\$($change.key)"
             if ((Get-OfflineHiveKeyState -HiveKey $path) -ne 'Present') { throw "The offline key '$path' is not present. No changes were made." }
             $current = (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).$($change.name)
             if ($null -eq $current) { $current = 0 }
             if ([int]$current -ne [int]$change.from) {
+                if ($AcceptTarget -and [int]$current -eq [int]$change.to) { $done += $change; continue }
                 if ($change.optional) { $skipped += $change; continue }
                 throw "$($change.key)\$($change.name) is $current, expected $($change.from). No changes were made."
             }
@@ -341,14 +410,20 @@ function Set-OfflineRegistryDword {
                 break
             }
         }
-        return [pscustomobject]@{ Applied = @($applied); Skipped = $skipped; Error = $failure }
+        return [pscustomobject]@{ Applied = @($applied); Skipped = $skipped; AlreadyDone = $done; Error = $failure }
     }
 }
 
 function Save-ManaManifest {
+    # UTF-8 without a BOM in both Windows PowerShell 5.1 and PowerShell 7, so a non-ASCII computer name round-trips.
     Param([Parameter(Mandatory = $true)]$Manifest, [Parameter(Mandatory = $true)][string]$Path)
     $Manifest.updatedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
-    $Manifest | ConvertTo-Json -Depth 6 | Out-File -FilePath $Path -Encoding Ascii -ErrorAction Stop
+    [System.IO.File]::WriteAllText($Path, ($Manifest | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+}
+
+function Read-ManaManifest {
+    Param([Parameter(Mandatory = $true)][string]$Path)
+    return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
 }
 
 $status = $STATUS_ERROR
@@ -376,29 +451,24 @@ try {
         if ([string]::IsNullOrWhiteSpace($BackupFile) -or -not [System.IO.Path]::IsPathRooted($BackupFile) -or -not (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
             throw "Mode=Rollback requires BackupFile=<full path> to the mana-repair-manifest.json written by Repair. Not found: '$BackupFile'."
         }
-        $manifest = Get-Content -LiteralPath $BackupFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $manifest = Read-ManaManifest -Path $BackupFile
         $targets = Get-ManaRollbackTarget -WindowsRoot $windowsRoot -ControlSet "$($manifest.controlSet)"
         $reasons = @(Test-ManaRollbackManifest -Manifest $manifest -Offline $offline -Targets $targets)
         if ($reasons.Count) { throw "BackupFile '$BackupFile' cannot be used: $($reasons -join '; '). No changes were made." }
 
-        # Check everything before changing anything: a published name can be reused by another driver, so only
-        # names that still belong to a MANA package are removed.
+        # Check everything before changing anything: a published name can be reused by another driver or another MANA
+        # package, so only names that still hold the INF and version Repair added are removed.
         $present = Get-OfflineManaDriverEntry -ImageRoot $imageRoot
-        $toRemove = @()
-        ForEach ($driver in @($manifest.addedDrivers)) {
-            $name = "$($driver.publishedName)".ToLowerInvariant()
-            if ($present.ContainsKey($name)) { $toRemove += $name }
-            elseif (@(Get-WindowsDriver -Path $imageRoot -ErrorAction Stop | Where-Object { "$($_.Driver)".ToLowerInvariant() -eq $name }).Count) {
-                throw "$name is no longer a MANA driver package in the offline image. No changes were made."
-            }
-        }
+        $imageDrivers = @(Get-WindowsDriver -Path $imageRoot -ErrorAction Stop | ForEach-Object { "$($_.Driver)" })
+        $toRemove = @(Resolve-ManaDriverRemoval -AddedDrivers @($manifest.addedDrivers) -Present $present -ImageDriverNames $imageDrivers)
         # A reinstall flag the guest already used at boot has been cleared by Plug and Play; there is nothing to undo.
         $registryChanges = @($manifest.registryChanges | ForEach-Object {
                 [pscustomobject]@{ key = $_.key; name = $_.name; from = [int]$_.after; to = [int]$_.before; optional = ($_.name -eq 'ConfigFlags') }
             })
         if ($registryChanges.Count) {
-            $result = Set-OfflineRegistryDword -Changes $registryChanges -ControlSet "$($manifest.controlSet)"
+            $result = Set-OfflineRegistryDword -Changes $registryChanges -ControlSet "$($manifest.controlSet)" -AcceptTarget
             ForEach ($change in @($result.Applied)) { Log-Output "Restored $($manifest.controlSet)\$($change.key)\$($change.name) to $($change.to)." }
+            ForEach ($change in @($result.AlreadyDone)) { Log-Output "$($manifest.controlSet)\$($change.key)\$($change.name) already holds its original value $($change.to)." }
             ForEach ($change in @($result.Skipped)) { Log-Warning "Left $($change.key)\$($change.name) unchanged: it no longer holds the value Repair wrote (Plug and Play has already used the reinstall flag)." }
             if ($result.Error) { throw "Rollback stopped: $($result.Error). The driver packages were not removed." }
         }
@@ -421,7 +491,10 @@ try {
         $repairVmPackages = @()
         if (@($before.problems | Where-Object { $_ -in 'mana-driver-missing', 'mana-bus-driver-missing', 'mana-ethernet-driver-missing' }).Count) {
             $source = Get-OfflineDriverPackage -WindowsRoot $env:SystemRoot -InfPrefix 'mana'
-            $repairVmPackages = @($source.packages | ForEach-Object {
+            ForEach ($pkg in @($source.packages | Where-Object { $_.payload -ne 'complete' })) {
+                Log-Warning "Not using the repair VM package $($pkg.package): its payload is $($pkg.payload) (missing: $(@($pkg.missingBinaries) -join ', '))."
+            }
+            $repairVmPackages = @($source.packages | Where-Object { $_.payload -eq 'complete' } | ForEach-Object {
                     $_ | Add-Member -NotePropertyName infPath -NotePropertyValue (Join-Path "$env:SystemRoot\System32\DriverStore\FileRepository\$($_.package)" $_.inf) -PassThru
                 })
         }
@@ -430,7 +503,8 @@ try {
             switch ($action.type) {
                 'AddDriverPackage' { Log-Output "PLAN: add driver package $($action.inf) ($($action.driverVer)) from the repair VM" }
                 'EnableService' { Log-Output "PLAN: set $($action.service) Start $($action.from) -> $($action.to)" }
-                'ReinstallDevice' { Log-Output ("PLAN: flag {0} for reinstall at next boot (ConfigFlags 0x{1:X} -> 0x{2:X})" -f $action.device, $action.from, $action.to) }
+                'ReinstallDevice' { Log-Output ("PLAN: flag {0} for reinstall at next boot{3} (ConfigFlags 0x{1:X} -> 0x{2:X})" -f $action.device, $action.from, $action.to, $(if ($action.enable) { ' and re-enable it' } else { '' })) }
+                'EnableDevice' { Log-Output ("PLAN: re-enable {0} (ConfigFlags 0x{1:X} -> 0x{2:X})" -f $action.device, $action.from, $action.to) }
             }
         }
         ForEach ($blocker in $plan.blockers) { Log-Warning "BLOCKED: $blocker" }
@@ -513,13 +587,13 @@ try {
                 }
                 ForEach ($action in @($registryPlan.actions)) {
                     if ($action.type -eq 'EnableService') { Log-Output "PLAN (after staging): set $($action.service) Start $($action.from) -> $($action.to)" }
-                    elseif ($action.type -eq 'ReinstallDevice') { Log-Output ("PLAN (after staging): flag {0} for reinstall at next boot (ConfigFlags 0x{1:X} -> 0x{2:X})" -f $action.device, $action.from, $action.to) }
+                    elseif ($action.type -in 'ReinstallDevice', 'EnableDevice') { Log-Output ("PLAN (after staging): set {0} ConfigFlags 0x{1:X} -> 0x{2:X}" -f $action.device, $action.from, $action.to) }
                 }
             }
 
             $registryChanges = @($registryPlan.actions | ForEach-Object {
                     if ($_.type -eq 'EnableService') { [pscustomobject]@{ key = "Services\$($_.service)"; name = 'Start'; from = $_.from; to = $_.to } }
-                    elseif ($_.type -eq 'ReinstallDevice') { [pscustomobject]@{ key = "Enum\$($_.device)"; name = 'ConfigFlags'; from = $_.from; to = $_.to } }
+                    elseif ($_.type -in 'ReinstallDevice', 'EnableDevice') { [pscustomobject]@{ key = "Enum\$($_.device)"; name = 'ConfigFlags'; from = $_.from; to = $_.to } }
                 })
             if ($registryChanges.Count) {
                 $result = Set-OfflineRegistryDword -Changes $registryChanges -BackupDirectory $evidenceRoot -ControlSet $manifest.controlSet -RequireCurrent

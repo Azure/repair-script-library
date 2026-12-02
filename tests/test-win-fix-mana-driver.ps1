@@ -27,7 +27,7 @@ Assert-True ($parseErrors.Count -eq 0) "The repair script must parse cleanly: $(
 # Script-level constants first, then the functions that use them.
 ForEach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-        $statement.Left.Extent.Text -match '^\$(manifestSchema|demandStart|serviceDisabled|reinstallFlag|minimumBuild|servicePattern|devicePattern|registryKeyPattern|publishedDriverPattern|controlSetPattern)$') {
+        $statement.Left.Extent.Text -match '^\$(manifestSchema|demandStart|serviceDisabled|reinstallFlag|minimumBuild|servicePattern|devicePattern|registryKeyPattern|publishedDriverPattern|controlSetPattern|disabledFlag)$') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
@@ -47,7 +47,7 @@ $packages = @(
     [pscustomobject]@{ inf = 'manavf.inf'; package = 'manavf.inf_amd64_a'; driverVer = '1/1/2026,2.0.18.52'; infPath = 'C:\x\manavf.inf'; services = @('Mana', 'ManaDirect'); hardwareIds = @('MANA_BUS\VEN_1414&ROLE_004C'); class = 'Net' },
     [pscustomobject]@{ inf = 'mana_bus_vf.inf'; package = 'mana_bus_vf.inf_amd64_b'; driverVer = '1/1/2026,2.0.18.52'; infPath = 'C:\x\mana_bus_vf.inf'; services = @('mana_bus'); hardwareIds = @('PCI\VEN_1414&DEV_00BA'); class = 'System' }
 )
-function Get-ActionText { Param($Plan) @($Plan.actions | ForEach-Object { if ($_.type -eq 'AddDriverPackage') { "Add:$($_.inf)" } elseif ($_.type -eq 'EnableService') { "Enable:$($_.service):$($_.from):$($_.to)" } else { "Reinstall:$($_.device):$($_.from):$($_.to)" } }) -join ',' }
+function Get-ActionText { Param($Plan) @($Plan.actions | ForEach-Object { if ($_.type -eq 'AddDriverPackage') { "Add:$($_.inf)" } elseif ($_.type -eq 'EnableService') { "Enable:$($_.service):$($_.from):$($_.to)" } elseif ($_.type -eq 'EnableDevice') { "EnableDevice:$($_.device):$($_.from):$($_.to)" } else { "Reinstall:$($_.device):$($_.from):$($_.to)" } }) -join ',' }
 
 $plan = Get-ManaRepairPlan -Assessment (New-Assessment) -RepairVmPackages $packages -RepairVmArchitecture 'AMD64'
 Assert-True (@($plan.actions).Count -eq 0 -and @($plan.blockers).Count -eq 0) 'A ready installation needs no action.'
@@ -75,6 +75,19 @@ Assert-Equal "Add:manavf.inf,Add:mana_bus_vf.inf,Enable:Mana:4:3,Reinstall:$($ni
 
 $plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems "mana-device-not-bound:$($vf.path)", "mana-device-not-bound:$($vf.path)" -Packages $packages -Devices @($vf)) -RepairVmArchitecture 'AMD64'
 Assert-Equal 1 @($plan.actions).Count 'A device is flagged once.'
+
+# A disabled VF is re-enabled; disabled and not bound on the same device become one ConfigFlags change.
+$disabledVf = [pscustomobject]@{ path = $vf.path; service = 'mana_bus'; configFlags = 1 }
+$plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems "mana-device-disabled:$($vf.path)" -Packages $packages -Devices @($disabledVf)) -RepairVmArchitecture 'AMD64'
+Assert-Equal "EnableDevice:$($vf.path):1:0" (Get-ActionText $plan) 'A disabled MANA device has its disabled bit cleared.'
+$disabledUnbound = [pscustomobject]@{ path = $vf.path; service = $null; configFlags = 1 }
+$plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems "mana-device-disabled:$($vf.path)", "mana-device-not-bound:$($vf.path)" -Packages $packages -Devices @($disabledUnbound)) -RepairVmArchitecture 'AMD64'
+Assert-Equal "Reinstall:$($vf.path):1:32" (Get-ActionText $plan) 'Re-enabling and reinstalling one device is a single ConfigFlags change.'
+
+# An incomplete staged package cannot restore a binary, so it does not make the missing binary repairable.
+$incompletePkgs = @($packages | ForEach-Object { $_.PSObject.Copy() }); $incompletePkgs[0] | Add-Member payload 'incomplete'
+$plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems 'mana-driver-binary-missing:Mana' -Packages $incompletePkgs -Devices @($nic)) -RepairVmArchitecture 'AMD64'
+Assert-True (@($plan.blockers) -contains 'mana-driver-binary-missing:Mana') 'A binary only an incomplete package provides is not repairable.'
 
 # A partially populated store gets only the package for the missing function.
 $plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems 'mana-ethernet-driver-missing' -Packages @($packages[1])) -RepairVmPackages $packages -RepairVmArchitecture 'AMD64'
@@ -117,12 +130,16 @@ Write-Host "PASS: repair planning (ready, disabled, missing, already-seen device
 $offline = [pscustomobject]@{ BuildNumber = '20348'; GuestComputerName = 'guest01' }
 function New-Manifest {
     Param($Changes = @(@{ key = 'Services\mana_bus'; name = 'Start'; before = 4; after = 3 }, @{ key = "Enum\$($vf.path)"; name = 'ConfigFlags'; before = 0; after = 32 }),
-        $Drivers = @(@{ publishedName = 'oem9.inf'; inf = 'manavf.inf' }), $Build = '20348', $Schema = $manifestSchema, $ControlSet = 'ControlSet002')
+        $Drivers = @(@{ publishedName = 'oem9.inf'; inf = 'manavf.inf'; version = '2.0.18.52' }), $Build = '20348', $Schema = $manifestSchema, $ControlSet = 'ControlSet002')
     [pscustomobject]@{ schema = $Schema; controlSet = $ControlSet; guest = [pscustomobject]@{ buildNumber = $Build; computerName = 'guest01' }; registryChanges = $Changes; addedDrivers = $Drivers }
 }
 $targets = [pscustomobject]@{ controlSetFound = $true; services = @('mana_bus', 'Mana'); devices = @($vf.path, $nic.path) }
 Assert-Equal 0 @(Test-ManaRollbackManifest -Manifest (New-Manifest) -Offline $offline -Targets $targets).Count 'A valid manifest has no rejection reason.'
 $rejected = @(
+    @{ Name = 'driver without a recorded version'; M = (New-Manifest -Drivers @(@{ publishedName = 'oem9.inf'; inf = 'manavf.inf' })) },
+    @{ Name = 'driver recorded with a non-MANA INF'; M = (New-Manifest -Drivers @(@{ publishedName = 'oem9.inf'; inf = 'netvsc.inf'; version = '1' })) },
+    @{ Name = 'ConfigFlags sets the disabled bit'; M = (New-Manifest -Changes @(@{ key = "Enum\$($vf.path)"; name = 'ConfigFlags'; before = 0; after = 1 })) },
+    @{ Name = 'ConfigFlags clears the reinstall bit'; M = (New-Manifest -Changes @(@{ key = "Enum\$($vf.path)"; name = 'ConfigFlags'; before = 33; after = 1 })) },
     @{ Name = 'boot-critical service'; M = (New-Manifest -Changes @(@{ key = 'Services\storvsc'; name = 'Start'; before = 4; after = 0 })) },
     @{ Name = 'non-MANA service with the Repair transition'; M = (New-Manifest -Changes @(@{ key = 'Services\storvsc'; name = 'Start'; before = 4; after = 3 })) },
     @{ Name = 'MANA service with another transition'; M = (New-Manifest -Changes @(@{ key = 'Services\mana_bus'; name = 'Start'; before = 4; after = 0 })) },
@@ -144,9 +161,44 @@ $rejected = @(
 ForEach ($case in $rejected) {
     Assert-True (@(Test-ManaRollbackManifest -Manifest $case.M -Offline $offline -Targets $targets).Count -gt 0) "Manifest '$($case.Name)' must be rejected."
 }
+ForEach ($accepted in @(@(1, 0), @(1, 32), @(0, 32), @(5, 36))) {
+    $m = New-Manifest -Changes @(@{ key = "Enum\$($vf.path)"; name = 'ConfigFlags'; before = $accepted[0]; after = $accepted[1] })
+    Assert-Equal 0 @(Test-ManaRollbackManifest -Manifest $m -Offline $offline -Targets $targets).Count "ConfigFlags $($accepted[0]) -> $($accepted[1]) (reinstall set and/or disabled cleared) must be accepted."
+}
 $missingSet = [pscustomobject]@{ controlSetFound = $false; services = @(); devices = @() }
 Assert-True (@(Test-ManaRollbackManifest -Manifest (New-Manifest) -Offline $offline -Targets $missingSet).Count -gt 0) 'A manifest whose control set is not on the disk must be rejected.'
 Write-Host "PASS: rollback manifest validation (valid plus $($rejected.Count) rejections)."
+
+# --- Rollback package identity --------------------------------------------------------------------
+$added = @([pscustomobject]@{ publishedName = 'oem9.inf'; inf = 'manavf.inf'; version = '2.0.18.52' })
+$same = @{ 'oem9.inf' = [pscustomobject]@{ publishedName = 'oem9.inf'; inf = 'manavf.inf'; version = '2.0.18.52' } }
+Assert-Equal 'oem9.inf' ((Resolve-ManaDriverRemoval -AddedDrivers $added -Present $same -ImageDriverNames @('oem9.inf')) -join ',') 'The package Repair added is removed.'
+ForEach ($reused in @(@{ inf = 'mana_bus_vf.inf'; version = '2.0.18.52' }, @{ inf = 'manavf.inf'; version = '2.1.0.0' })) {
+    $other = @{ 'oem9.inf' = [pscustomobject]@{ publishedName = 'oem9.inf'; inf = $reused.inf; version = $reused.version } }
+    $threw = $false
+    try { Resolve-ManaDriverRemoval -AddedDrivers $added -Present $other -ImageDriverNames @('oem9.inf') | Out-Null } catch { $threw = $_.Exception.Message -match 'not the manavf.inf 2.0.18.52' }
+    Assert-True $threw "A published name reused by $($reused.inf) $($reused.version) must stop Rollback."
+}
+$threw = $false
+try { Resolve-ManaDriverRemoval -AddedDrivers $added -Present @{} -ImageDriverNames @('OEM9.inf') | Out-Null } catch { $threw = $_.Exception.Message -match 'no longer a MANA driver' }
+Assert-True $threw 'A published name now used by a non-MANA driver must stop Rollback.'
+Assert-Equal 0 @(Resolve-ManaDriverRemoval -AddedDrivers $added -Present @{} -ImageDriverNames @()).Count 'A package already removed is skipped, so Rollback can be run again.'
+Write-Host 'PASS: rollback removes only the INF and version Repair added (reused name, other version, non-MANA reuse, already removed).'
+
+# --- Manifest encoding ----------------------------------------------------------------------------
+$manifestFile = Join-Path ([System.IO.Path]::GetTempPath()) ('mana-manifest-' + [guid]::NewGuid().ToString('N') + '.json')
+try {
+    $guestName = 'gu' + [char]0x00E9 + 'st-' + [char]0x00FC + [char]0x4E2D
+    $written = [ordered]@{ schema = $manifestSchema; updatedAtUtc = $null; controlSet = 'ControlSet002'; guest = [ordered]@{ buildNumber = '20348'; computerName = $guestName }; addedDrivers = @(); registryChanges = @() }
+    Save-ManaManifest -Manifest $written -Path $manifestFile
+    $read = Read-ManaManifest -Path $manifestFile
+    Assert-Equal $guestName $read.guest.computerName 'A non-ASCII computer name survives the manifest round trip.'
+    Assert-Equal 0 @(Test-ManaRollbackManifest -Manifest $read -Offline ([pscustomobject]@{ BuildNumber = '20348'; GuestComputerName = $guestName }) -Targets $targets).Count 'Repair''s own manifest is accepted for a non-ASCII guest.'
+    $bytes = [System.IO.File]::ReadAllBytes($manifestFile)
+    Assert-True ($bytes[0] -ne 0xEF) 'The manifest is written without a BOM.'
+    Write-Host 'PASS: the manifest is UTF-8, so a non-ASCII guest name round-trips.'
+}
+finally { Remove-Item -LiteralPath $manifestFile -ErrorAction SilentlyContinue }
 
 # --- Offline MANA driver discovery ----------------------------------------------------------------
 function Get-WindowsDriver {
@@ -228,6 +280,19 @@ try {
     Assert-Equal 4 (Get-ItemProperty "$scratch2\Services\mana_bus").Start 'Rollback writes the recorded control set.'
     Assert-Equal 4 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'The current control set is left alone.'
 
+    # Rollback can be run again: a value already restored is accepted; Repair keeps the strict check.
+    Set-ItemProperty -Path "$scratch\Services\mana_bus" -Name Start -Value 4 -Type DWord
+    $result = Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 3 4) -ControlSet ControlSet001 -AcceptTarget
+    Assert-Equal 1 @($result.AlreadyDone).Count 'Rollback accepts a value already restored.'
+    Assert-Equal 0 @($result.Applied).Count 'Nothing is written for a value already restored.'
+    $threw = $false
+    try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 3 4) -ControlSet ControlSet001 | Out-Null } catch { $threw = $_.Exception.Message -match 'expected 3' }
+    Assert-True $threw 'Without -AcceptTarget a value already at the target is still a conflict.'
+    Set-ItemProperty -Path "$scratch\Services\mana_bus" -Name Start -Value 2 -Type DWord
+    $threw = $false
+    try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 3 4) -ControlSet ControlSet001 -AcceptTarget | Out-Null } catch { $threw = $_.Exception.Message -match 'expected 3' }
+    Assert-True $threw 'Rollback still rejects any other value.'
+
     # A write that fails part-way must return the values already written, so Rollback can undo them.
     Set-ItemProperty -Path "$scratch\Services\mana_bus" -Name Start -Value 4 -Type DWord
     Set-ItemProperty -Path "$scratch\$deviceKey" -Name ConfigFlags -Value 0 -Type DWord
@@ -257,7 +322,7 @@ try {
     Assert-Equal 3 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'The value was written before the read-back failed.'
     Assert-Equal 'Services\mana_bus' (@($result.Applied | ForEach-Object { $_.key }) -join ',') 'The written value is in Applied; nothing after the failure is written.'
     Assert-True ($result.Error -match 'simulated read-back failure') 'The read-back failure is returned to the caller.'
-    Write-Host 'PASS: registry write path (stale-plan gate, missing key, exact control set, offline-target gate, .reg backup, read-back, rollback, used reinstall flag, partial failure, failed read-back recorded).'
+    Write-Host 'PASS: registry write path (stale-plan gate, missing key, exact control set, offline-target gate, .reg backup, read-back, rollback, used reinstall flag, partial failure, failed read-back recorded, rerun Rollback).'
 }
 finally {
     Remove-Item -Path $scratchRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -284,4 +349,6 @@ Assert-True ($sourceText -match '(?s)Add-WindowsDriver -Path.*\$staged = Get-Man
 Assert-True ($sourceText.IndexOf('Add-WindowsDriver -Path') -lt $sourceText.IndexOf('Set-OfflineRegistryDword -Changes $registryChanges -BackupDirectory')) 'Packages are added before any registry value changes, so a DISM failure leaves the registry untouched.'
 Assert-True ($sourceText -match '(?s)Mode -eq .Report.\).*No changes were made') 'Report mode must say that it made no changes.'
 Assert-True ($sourceText -match '\[MANA-REPAIR-JSON\]') 'The repair must emit its machine-readable result.'
+Assert-True ($sourceText -notmatch '(?i)-Encoding\s+Ascii') 'The manifest must not be written as ASCII.'
+Assert-True ($sourceText -match "Where-Object \{ \`$_\.payload -eq 'complete' \}") 'Only repair VM packages with a complete payload are added.'
 Write-Host 'PASS: static safety contract (Report default, signed drivers, offline DISM only, gated writes, packages before registry, JSON result).'

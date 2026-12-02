@@ -93,10 +93,16 @@ try {
     Assert-Equal 'manavf.inf_amd64_0123456789abcdef' (@($mana.packages).package -join ',') 'Only MANA packages with an INF present are returned; a directory without its INF is skipped.'
     Assert-Equal 'examplesvc,quoted;svc' (@($mana.packages)[0].services -join ',') 'Package services come from the INF.'
     Assert-Equal 'mlx5.inf_amd64_fedcba9876543210' (@((Get-OfflineDriverPackage -WindowsRoot $windowsRoot -InfPrefix 'mlx').packages).package -join ',') 'Mellanox packages are found with their own prefix.'
+    Assert-Equal 'incomplete' @($mana.packages)[0].payload 'A package without the binary its INF declares is incomplete.'
+    Assert-Equal 'example.sys' (@($mana.packages)[0].missingBinaries -join ',') 'The missing binary is named.'
+    New-Item -ItemType Directory -Path (Join-Path $manaPkg 'amd64') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $manaPkg 'amd64\EXAMPLE.SYS') -Value 'x'
+    Assert-Equal 'complete' @((Get-OfflineDriverPackage -WindowsRoot $windowsRoot -InfPrefix 'mana').packages)[0].payload 'A binary in a subdirectory, in any case, completes the payload.'
+    Assert-Equal 'unknown' @((Get-OfflineDriverPackage -WindowsRoot $windowsRoot -InfPrefix 'mlx').packages)[0].payload 'An INF without ServiceBinary has a payload that cannot be checked.'
 
     $missingStore = Get-OfflineDriverPackage -WindowsRoot (Join-Path $fixtureRoot 'NoWindows') -InfPrefix 'mana'
     Assert-True (-not $missingStore.repositoryFound) 'A missing driver store must be reported as not found, not as no packages.'
-    Write-Host 'PASS: driver store discovery (MANA, Mellanox, INF-less directory, missing store).'
+    Write-Host 'PASS: driver store discovery (MANA, Mellanox, INF-less directory, missing store, payload complete/incomplete/unknown).'
 
     # --- ImagePath mapping --------------------------------------------------------------------------
     Assert-Equal "$windowsRoot\System32\drivers\netvsc.sys" (Resolve-ManaServiceBinaryPath -WindowsRoot $windowsRoot -ServiceName 'netvsc' -ImagePath '\SystemRoot\System32\drivers\netvsc.sys') '\SystemRoot must map to the attached disk.'
@@ -187,6 +193,8 @@ $cases = @(
     @{ Name = 'only the RDMA package staged'; Finding = (New-Finding $okNetvsc -Packages @($rdmaPkg)); Verdict = 'NOT_READY'; Problems = 'mana-bus-driver-missing;mana-ethernet-driver-missing' },
     @{ Name = 'only the bus package staged'; Finding = (New-Finding $okNetvsc -Packages @($busPkg)); Verdict = 'NOT_READY'; Problems = 'mana-ethernet-driver-missing' },
     @{ Name = 'Ethernet ID listed by a non-Net package'; Finding = (New-Finding $okNetvsc -Packages @($busPkg, [pscustomobject]@{ package = 'x'; class = 'System'; hardwareIds = @('MANA_BUS\VEN_1414&ROLE_004C') })); Verdict = 'NOT_READY'; Problems = 'mana-ethernet-driver-missing' },
+    @{ Name = 'bus package with an incomplete payload'; Finding = (New-Finding $okNetvsc -Packages @(([pscustomobject]@{ package = 'b'; class = 'System'; hardwareIds = @('PCI\VEN_1414&DEV_00BA'); payload = 'incomplete' }), $netPkg)); Verdict = 'NOT_READY'; Problems = 'mana-bus-driver-missing' },
+    @{ Name = 'Ethernet package payload not checkable'; Finding = (New-Finding $okNetvsc -Packages @($busPkg, [pscustomobject]@{ package = 'n'; class = 'Net'; hardwareIds = @('MANA_BUS\VEN_1414&ROLE_004C'); payload = 'unknown' })); Verdict = 'UNKNOWN'; Problems = '' },
     @{ Name = 'only the Ethernet package staged'; Finding = (New-Finding $okNetvsc -Packages @($netPkg)); Verdict = 'NOT_READY'; Problems = 'mana-bus-driver-missing' }
 )
 ForEach ($case in $cases) {
@@ -212,10 +220,16 @@ $deviceCases = @(
     @{ Name = 'device bound to a deleted service'; D = @(@{ path = 'MANA_BUS\R\1'; service = 'Mana'; configFlags = 0 }); S = @(@{ name = 'Mana'; present = $false }); Verdict = 'NOT_READY'; Problems = 'mana-driver-service-missing:Mana' },
     @{ Name = 'deleted service, staged, device flagged'; D = @(@{ path = 'MANA_BUS\R\1'; service = 'Mana'; configFlags = 0x20 }); S = @(@{ name = 'Mana'; present = $false }); Verdict = 'READY'; Problems = '' },
     @{ Name = 'deleted service not staged'; D = @(@{ path = 'MANA_BUS\R\1'; service = 'Gone'; configFlags = 0x20 }); S = @(@{ name = 'Gone'; present = $false }); Verdict = 'NOT_READY'; Problems = 'mana-driver-service-missing:Gone' },
+    @{ Name = 'binary missing, device flagged, staged package incomplete'; D = @(@{ path = 'MANA_BUS\R\1'; service = 'Mana'; configFlags = 0x20 }); S = @(@{ name = 'Mana'; present = $true; start = 3; binaryPresent = $false }); Incomplete = $true; Verdict = 'NOT_READY'; Problems = 'mana-driver-binary-missing:Mana' },
+    @{ Name = 'disabled Ethernet function'; D = @(@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\1'; service = 'Mana'; configFlags = 0x1 }); S = @(@{ name = 'Mana'; present = $true; start = 3; binaryPresent = $true }); Verdict = 'NOT_READY'; Problems = 'mana-device-disabled:MANA_BUS\VEN_1414&ROLE_004C\1' },
+    @{ Name = 'disabled VF'; D = @(@{ path = 'PCI\VEN_1414&DEV_00BA\1'; service = 'mana_bus'; configFlags = 0x1 }); S = @(@{ name = 'mana_bus'; present = $true; start = 3; binaryPresent = $true }); Verdict = 'NOT_READY'; Problems = 'mana-device-disabled:PCI\VEN_1414&DEV_00BA\1' },
+    @{ Name = 'disabled RDMA function'; D = @(@{ path = 'MANA_BUS\VEN_1414&ROLE_0003\1'; service = 'mana_ib'; configFlags = 0x1 }); S = @(); Verdict = 'READY'; Problems = '' },
     @{ Name = 'binary missing, staged, no device yet'; D = @(); S = @(@{ name = 'Mana'; present = $true; start = 3; binaryPresent = $false }); Verdict = 'READY'; Problems = '' }
 )
 ForEach ($case in $deviceCases) {
-    $finding = New-Finding $okNetvsc -Packages $pkgs -Services $case.S
+    $casePkgs = $pkgs
+    if ($case.Incomplete) { $casePkgs = @($pkgs | ForEach-Object { $c = $_.PSObject.Copy(); if ($c.class -eq 'Net') { $c | Add-Member payload 'incomplete' }; $c }) + @([pscustomobject]@{ package = 'manavf.inf_y'; class = 'Net'; hardwareIds = @('MANA_BUS\VEN_1414&ROLE_004C') }) }
+    $finding = New-Finding $okNetvsc -Packages $casePkgs -Services $case.S
     $finding.manaDevices = @($case.D | ForEach-Object { [pscustomobject]$_ })
     $finding.manaDevicesRead = $true
     $result = Get-ManaDriveAssessment -Finding $finding

@@ -95,7 +95,9 @@ function Get-InfDriverFact {
 
 function Get-OfflineDriverPackage {
     # Driver packages staged in the offline driver store whose INF name starts with $InfPrefix.
-    # repositoryFound distinguishes "no package" from "could not look".
+    # repositoryFound distinguishes "no package" from "could not look". payload says whether the package directory
+    # holds every ServiceBinary its INF declares: Plug and Play copies drivers from there when it installs a device,
+    # so an incomplete package cannot restore a driver. "unknown" means the INF declares no ServiceBinary to check.
     Param([string]$WindowsRoot, [string]$InfPrefix)
 
     $repository = "$WindowsRoot\System32\DriverStore\FileRepository"
@@ -108,6 +110,13 @@ function Get-OfflineDriverPackage {
         $infPath = Join-Path $dir.FullName $infName
         if (-not (Test-Path -LiteralPath $infPath -PathType Leaf)) { continue }
         $facts = Get-InfDriverFact -Lines @(Get-Content -LiteralPath $infPath -ErrorAction Stop)
+        $payload = 'unknown'
+        $missing = @()
+        if (@($facts.serviceBinaries).Count) {
+            $files = @(Get-ChildItem -LiteralPath $dir.FullName -File -Recurse -ErrorAction Stop | ForEach-Object { $_.Name })
+            $missing = @($facts.serviceBinaries | Where-Object { $files -notcontains $_ })
+            $payload = $(if ($missing.Count) { 'incomplete' } else { 'complete' })
+        }
         $result.packages += [pscustomobject]@{
             package         = $dir.Name
             inf             = $infName
@@ -116,9 +125,17 @@ function Get-OfflineDriverPackage {
             serviceBinaries = $facts.serviceBinaries
             hardwareIds     = $facts.hardwareIds
             class           = $facts.class
+            payload         = $payload
+            missingBinaries = $missing
         }
     }
     return $result
+}
+
+function Get-ManaUsablePackage {
+    # The packages whose payload is not known to be incomplete or unverifiable: the only ones that can provide a driver.
+    Param([AllowEmptyCollection()][object[]]$Packages = @())
+    return @($Packages | Where-Object { $_ -and @('incomplete', 'unknown') -notcontains "$($_.payload)" })
 }
 
 function Resolve-ManaServiceBinaryPath {
@@ -235,29 +252,44 @@ function Get-ManaDriveAssessment {
     }
 
     # Networking needs both the VF bus driver and a Net-class Ethernet driver. A store holding only some MANA
-    # packages (only the RDMA package, for example) is not ready even before any MANA device has been seen.
+    # packages (only the RDMA package, for example) is not ready even before any MANA device has been seen. Only a
+    # package whose payload is complete counts: one missing a declared binary cannot install the driver, and one whose
+    # payload cannot be checked leaves the function unknown.
     $ids = Get-ManaFunctionId
+    $usable = @(Get-ManaUsablePackage -Packages $Finding.manaPackages)
+    $unverified = @($Finding.manaPackages | Where-Object { $_ -and "$($_.payload)" -eq 'unknown' })
+    $incomplete = @($Finding.manaPackages | Where-Object { $_ -and "$($_.payload)" -eq 'incomplete' } | ForEach-Object { "$($_.package)" })
     if (-not $Finding.driverStoreFound) { $unknowns += 'driver-store-unreadable' }
     elseif (@($Finding.manaPackages).Count -eq 0) { $problems += 'mana-driver-missing' }
     else {
-        if (-not (Test-ManaPackageCoverage -Packages $Finding.manaPackages -Id $ids.vfBus)) { $problems += 'mana-bus-driver-missing' }
-        if (-not (Test-ManaPackageCoverage -Packages $Finding.manaPackages -Id $ids.ethernet -Class 'Net')) { $problems += 'mana-ethernet-driver-missing' }
+        ForEach ($function in @(@('mana-bus-driver-missing', $ids.vfBus, '', 'bus'), @('mana-ethernet-driver-missing', $ids.ethernet, 'Net', 'ethernet'))) {
+            if (Test-ManaPackageCoverage -Packages $usable -Id $function[1] -Class $function[2]) { continue }
+            if (Test-ManaPackageCoverage -Packages $unverified -Id $function[1] -Class $function[2]) { $unknowns += "mana-driver-payload-unknown:$($function[3])" }
+            else { $problems += $function[0] }
+        }
     }
     if ($Finding.Contains('systemHiveRead') -and -not $Finding.systemHiveRead) { $unknowns += 'system-hive-unreadable' }
 
     # CONFIGFLAG_REINSTALL: Plug and Play installs the device again at the next boot, copying the driver
-    # binaries from the staged package and rewriting the service.
+    # binaries from the staged package and rewriting the service. CONFIGFLAG_DISABLED: the device is disabled and Plug
+    # and Play does not start it.
     $reinstallFlag = 0x20
+    $disabledFlag = 0x1
     $devices = @($Finding.manaDevices | Where-Object { $_ })
-    $stagedServices = @($Finding.manaPackages | ForEach-Object { $_.services })
+    $stagedServices = @($usable | ForEach-Object { $_.services })
     $optional = @()
     if ($Finding.Contains('manaDevicesRead') -and $Finding.manaDevicesRead -eq $false) { $unknowns += 'mana-devices-unknown' }
     ForEach ($device in $devices) {
+        $parts = "$($device.path)" -split '\\'
+        $deviceId = "$($parts[0])\$($parts[1])"
+        $required = (Test-ManaIdMatch -A $deviceId -B $ids.ethernet) -or (Test-ManaIdMatch -A $deviceId -B $ids.vfBus)
+        # A disabled VF or Ethernet function gives no MANA networking whatever its driver state.
+        if ($required -and ([int]$device.configFlags -band $disabledFlag)) { $problems += "mana-device-disabled:$($device.path)" }
         if ($device.service) {
             if ("$($device.service)" -notmatch '^[A-Za-z0-9_.-]{1,64}$') { $unknowns += "mana-device-service-invalid:$($device.path)" }
             continue
         }
-        if (Test-ManaDeviceDriverStaged -DevicePath $device.path -Packages $Finding.manaPackages) {
+        if (Test-ManaDeviceDriverStaged -DevicePath $device.path -Packages $usable) {
             # A device Windows has already seen keeps its instance key. Without a driver and without the reinstall
             # flag, Plug and Play treats it as configured and never installs the driver staged for it.
             if (-not ([int]$device.configFlags -band $reinstallFlag)) { $problems += "mana-device-not-bound:$($device.path)" }
@@ -266,10 +298,7 @@ function Get-ManaDriveAssessment {
             # A MANA_BUS child left without a driver is optional only when it is a known non-Ethernet function
             # (RDMA, for example). The Ethernet child and the VF itself are required, and a role this check does not
             # know cannot be assumed harmless.
-            $parts = "$($device.path)" -split '\\'
-            $deviceId = "$($parts[0])\$($parts[1])"
             $nonEthernet = @($ids.nonEthernet.Keys | Where-Object { Test-ManaIdMatch -A $deviceId -B $_ }).Count -gt 0
-            $required = (Test-ManaIdMatch -A $deviceId -B $ids.ethernet) -or (Test-ManaIdMatch -A $deviceId -B $ids.vfBus)
             if ($nonEthernet) { $optional += $device.path }
             elseif ($required) { $problems += "mana-device-no-driver:$($device.path)" }
             else { $unknowns += "mana-device-role-unknown:$($device.path)" }
@@ -289,8 +318,9 @@ function Get-ManaDriveAssessment {
         if ($svc.start -eq $serviceDisabled) { $problems += "mana-driver-disabled:$($svc.name)" }
         if ($null -eq $svc.binaryPresent) { $unknowns += "mana-driver-binary-unknown:$($svc.name)" }
         elseif ($svc.binaryPresent -eq $false) {
-            # Installing a staged package copies the binary back, so a missing binary is only a problem while
-            # no staged package provides the service or a device bound to it will not be reinstalled.
+            # Installing a staged package copies the binary back, so a missing binary is only a problem while no
+            # staged package with a complete payload provides the service or a device bound to it will not be
+            # reinstalled.
             $bound = @($devices | Where-Object { $_.service -eq $svc.name })
             $pending = ($stagedServices -contains $svc.name) -and
                 (@($bound | Where-Object { -not ([int]$_.configFlags -band $reinstallFlag) }).Count -eq 0)
@@ -299,7 +329,7 @@ function Get-ManaDriveAssessment {
     }
 
     $verdict = if ($problems.Count) { 'NOT_READY' } elseif ($unknowns.Count) { 'UNKNOWN' } else { 'READY' }
-    return [pscustomobject]@{ verdict = $verdict; problems = $problems; unknowns = $unknowns; optionalDevicesWithoutDriver = $optional }
+    return [pscustomobject]@{ verdict = $verdict; problems = $problems; unknowns = $unknowns; optionalDevicesWithoutDriver = $optional; incompletePackages = $incomplete }
 }
 
 function Get-OverallVerdict {
@@ -363,6 +393,7 @@ function Get-ManaOfflineAssessment {
         problems         = @()
         unknowns         = @()
         optionalDevicesWithoutDriver = @()
+        incompletePackages = @()
         readWarnings     = @()
     }
 
@@ -433,5 +464,6 @@ function Get-ManaOfflineAssessment {
     $finding.problems = @($assessment.problems)
     $finding.unknowns = @($assessment.unknowns)
     $finding.optionalDevicesWithoutDriver = @($assessment.optionalDevicesWithoutDriver)
+    $finding.incompletePackages = @($assessment.incompletePackages)
     return $finding
 }
