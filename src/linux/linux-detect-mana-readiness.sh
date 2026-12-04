@@ -35,8 +35,8 @@
 #   Emits one machine-readable JSON line prefixed with [MANA-EVIDENCE-JSON].
 #
 # .RESOLVES
-#   Nothing. Detection only. No automated MANA repair exists yet; the evidence identifies what a repair, or a
-#   kernel update to a release that includes the mana driver, would need to address.
+#   Nothing. Detection only. linux-fix-mana-driver repairs the rules and kernel arguments this check reports; a kernel
+#   without the mana driver needs a kernel update to a release that includes it.
 #
 # .PARAMETER 1 (optional)
 #   Device override for the attached OS disk, e.g. /dev/sdc or /dev/nvme1n1. Bash scripts receive
