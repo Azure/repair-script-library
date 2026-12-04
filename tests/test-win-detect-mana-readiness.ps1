@@ -69,6 +69,17 @@ $hwPkg = @([pscustomobject]@{ hardwareIds = $facts.hardwareIds })
 Assert-True (Test-ManaDeviceDriverStaged -DevicePath 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00\5&a&0&0' -Packages $hwPkg) 'A less specific INF ID matches a more specific device ID at an & boundary.'
 Assert-True (-not (Test-ManaDeviceDriverStaged -DevicePath 'PCI\VEN_1414&DEV_00BAX\1' -Packages $hwPkg)) 'An INF ID must not match across an ID boundary.'
 Assert-True (-not (Test-ManaDeviceDriverStaged -DevicePath 'MANA_BUS\VEN_1414&ROLE_0003\1' -Packages $hwPkg)) 'A device no package lists has no staged driver.'
+# Plug and Play matches an INF ID against the device's HardwareID and CompatibleIDs, not its instance ID: a
+# revision-specific INF ID is not a prefix of an instance ID that also carries SUBSYS.
+$vfInstance = 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00\5&a&0&0'
+$vfIds = @('PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00', 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414', 'PCI\VEN_1414&DEV_00BA&CC_020000', 'pci\ven_1414&dev_00ba&rev_00', 'PCI\VEN_1414&DEV_00BA', 'PCI\VEN_1414&CC_020000')
+$revPkg = @([pscustomobject]@{ hardwareIds = @('PCI\VEN_1414&DEV_00BA&REV_00') })
+Assert-True (-not (Test-ManaDeviceDriverStaged -DevicePath $vfInstance -Packages $revPkg)) 'Without the device''s ID lists a revision-specific INF ID cannot be matched (the reviewed false negative).'
+Assert-True (Test-ManaDeviceDriverStaged -DevicePath $vfInstance -DeviceIds $vfIds -Packages $revPkg) 'A revision-specific INF ID matches a device whose IDs list it, in any case.'
+Assert-True (Test-ManaDeviceDriverStaged -DevicePath $vfInstance -DeviceIds $vfIds -Packages $hwPkg) 'The VEN/DEV INF ID matches the device''s listed VEN/DEV ID.'
+Assert-True (-not (Test-ManaDeviceDriverStaged -DevicePath $vfInstance -DeviceIds @('PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00') -Packages $hwPkg)) 'An INF ID the device does not list does not match, even when it is a prefix of the instance ID.'
+Assert-True (-not (Test-ManaDeviceDriverStaged -DevicePath 'PCI\VEN_1414&DEV_00BAX\1' -DeviceIds @('PCI\VEN_1414&DEV_00BAX') -Packages $hwPkg)) 'An INF ID must not match across an ID boundary when the device IDs are known.'
+Assert-True (-not (Test-ManaDeviceDriverStaged -DevicePath $vfInstance -DeviceIds @('PCI\VEN_1414&DEV_00BA&REV_00&X') -Packages $revPkg)) 'A listed ID matches exactly, never as a prefix.'
 Assert-Equal 0 @((Get-InfDriverFact -Lines @()).services).Count 'An empty INF must yield no services.'
 Write-Host 'PASS: INF parsing (DriverVer, AddService with [Strings] expansion, null service, quoted semicolons, ServiceBinary).'
 
@@ -255,13 +266,24 @@ Assert-True (@($result.problems) -contains 'mana-device-no-driver:MANA_BUS\VEN_1
 Assert-Equal 0 @($result.optionalDevicesWithoutDriver).Count 'The Ethernet child is not reported as optional.'
 $finding = New-Finding $okNetvsc -Packages $pkgs; $finding.manaDevicesRead = $false
 Assert-Equal 'UNKNOWN' (Get-ManaDriveAssessment -Finding $finding).verdict 'Unreadable device instances block a READY claim.'
+# Review finding: a complete bus package with a revision-specific INF ID and a reinstall-flagged VF whose instance ID
+# carries SUBSYS. Matched against the device's own IDs, the driver is staged and the device will be installed.
+$revBusPkg = [pscustomobject]@{ package = 'mana_bus_vf.inf_r'; class = 'System'; services = @('mana_bus'); hardwareIds = @('PCI\VEN_1414&DEV_00BA&REV_00') }
+$finding = New-Finding $okNetvsc -Packages @($revBusPkg, $netPkg)
+$finding.manaDevices = @([pscustomobject]@{ path = $vfInstance; service = $null; configFlags = 0x20; hardwareIds = $vfIds })
+$finding.manaDevicesRead = $true
+$result = Get-ManaDriveAssessment -Finding $finding
+Assert-Equal 'READY' $result.verdict 'A reinstall-flagged VF that a revision-specific INF ID covers is READY.'
+$finding.manaDevices[0].configFlags = 0
+Assert-Equal "mana-device-not-bound:$vfInstance" ((Get-ManaDriveAssessment -Finding $finding).problems -join ';') 'Without the reinstall flag the same VF is staged but not bound, never no-driver.'
 
 function New-FakeHive {
-    Param([hashtable]$Values)
-    $r = [pscustomobject]@{ Values = $Values }
+    Param([hashtable]$Values, [string[]]$ControlSets = @('ControlSet001'))
+    $r = [pscustomobject]@{ Values = $Values; ControlSets = $ControlSets }
     $r | Add-Member ScriptMethod ReadDword { Param($key, $name) $this.Values["$key|$name"] }
     $r | Add-Member ScriptMethod ReadString { Param($key, $name) $this.Values["$key|$name"] }
-    $r | Add-Member ScriptMethod GetSubKeyNames { Param($key) if ($key -eq 'ControlSet001') { , @('Services') } else { $null } }
+    $r | Add-Member ScriptMethod ReadMultiString { Param($key, $name) $this.Values["$key|$name"] }
+    $r | Add-Member ScriptMethod GetSubKeyNames { Param($key) if ($this.ControlSets -contains $key) { , @('Services') } else { $null } }
     $r | Add-Member ScriptMethod Dispose { }
     return $r
 }
@@ -272,14 +294,22 @@ $enumReader = [pscustomobject]@{
         'ControlSet001\Enum\MANA_BUS'                              = @('VEN_1414&ROLE_004C')
         'ControlSet001\Enum\MANA_BUS\VEN_1414&ROLE_004C'           = @('6&b&0&1')
     }
-    Values = @{ 'ControlSet001\Enum\MANA_BUS\VEN_1414&ROLE_004C\6&b&0&1|Service' = 'Mana'; 'ControlSet001\Enum\MANA_BUS\VEN_1414&ROLE_004C\6&b&0&1|ConfigFlags' = [uint32]0x20 }
+    Values = @{
+        'ControlSet001\Enum\MANA_BUS\VEN_1414&ROLE_004C\6&b&0&1|Service' = 'Mana'
+        'ControlSet001\Enum\MANA_BUS\VEN_1414&ROLE_004C\6&b&0&1|ConfigFlags' = [uint32]0x20
+        'ControlSet001\Enum\PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00\5&a&0&0|HardwareID' = [string[]]@('PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00', 'pci\ven_1414&dev_00ba&rev_00', 'PCI\VEN_1414&DEV_00BA')
+        'ControlSet001\Enum\PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00\5&a&0&0|CompatibleIDs' = [string[]]@('PCI\VEN_1414&DEV_00BA&REV_00', 'PCI\VEN_1414&CC_020000')
+    }
 }
 $enumReader | Add-Member ScriptMethod GetSubKeyNames { Param($key) if ($this.Keys.ContainsKey($key)) { , $this.Keys[$key] } else { $null } }
 $enumReader | Add-Member ScriptMethod ReadString { Param($key, $name) $this.Values["$key|$name"] }
 $enumReader | Add-Member ScriptMethod ReadDword { Param($key, $name) $this.Values["$key|$name"] }
+$enumReader | Add-Member ScriptMethod ReadMultiString { Param($key, $name) $this.Values["$key|$name"] }
 $devices = @(Get-OfflineManaDevice -Reader $enumReader -ControlSet 'ControlSet001')
 Assert-Equal 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00\5&a&0&0|0|,MANA_BUS\VEN_1414&ROLE_004C\6&b&0&1|32|Mana' (@($devices | ForEach-Object { "$($_.path)|$($_.configFlags)|$($_.service)" }) -join ',') 'Only the MANA VF and MANA_BUS children are collected, with a missing ConfigFlags read as 0.'
-Write-Host "PASS: $($deviceCases.Count + 2) MANA device-instance cases and offline device enumeration."
+Assert-Equal 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00,PCI\VEN_1414&DEV_00BA&REV_00,PCI\VEN_1414&DEV_00BA,PCI\VEN_1414&CC_020000' ($devices[0].hardwareIds -join ',') 'HardwareID then CompatibleIDs are collected upper-cased, without duplicates.'
+Assert-Equal 0 @($devices[1].hardwareIds).Count 'A device without ID values has no IDs, so matching falls back to its instance ID.'
+Write-Host "PASS: $($deviceCases.Count + 4) MANA device-instance cases and offline device enumeration with HardwareID/CompatibleIDs."
 
 # --- A SYSTEM reader that fails to close invalidates what it read ----------------------------------
 $assessRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mana-win-dispose-" + [guid]::NewGuid().ToString('N'))
@@ -312,10 +342,156 @@ try {
         Assert-True (@($result.readWarnings | Where-Object { $_ -match 'Select\\Current' }).Count -eq 1) 'The invalid selection is named in the warning.'
     }
     Write-Host 'PASS: Select\Current=0 or a missing control set makes the assessment UNKNOWN.'
+
+    # Review finding: the next normal boot uses Select\Default. Current=1 is healthy, Default=2 has the MANA bus
+    # service disabled: the assessment reads ControlSet002, reports the divergence, and is not READY.
+    function Resolve-ManaServiceBinaryPath { Param($WindowsRoot, $ServiceName, $ImagePath) "$WindowsRoot\System32\drivers\$ServiceName.sys" }
+    $script:deniedBinary = $null
+    function Test-Path {
+        [CmdletBinding()]
+        Param([string]$LiteralPath, [string]$PathType)
+        if ($script:deniedBinary -and $LiteralPath -like "*\$script:deniedBinary") { Write-Error "Access to the path '$LiteralPath' is denied."; return $false }
+        return $true
+    }
+    $script:hive = @{
+        'Select|Current' = [uint32]1; 'Select|Default' = [uint32]2
+        'ControlSet001\Services\netvsc|Start' = [uint32]3; 'ControlSet001\Services\mana_bus|Start' = [uint32]3; 'ControlSet001\Services\Mana|Start' = [uint32]3
+        'ControlSet002\Services\netvsc|Start' = [uint32]3; 'ControlSet002\Services\mana_bus|Start' = [uint32]4; 'ControlSet002\Services\Mana|Start' = [uint32]3
+    }
+    function Open-OfflineRegistryReader { Param($Path) New-FakeHive $script:hive -ControlSets 'ControlSet001', 'ControlSet002' }
+    $result = Get-ManaOfflineAssessment -WindowsRoot $assessRoot
+    Assert-Equal 'ControlSet002|ControlSet001' "$($result.controlSet)|$($result.currentControlSet)" 'The next-boot control set (Default) is assessed; Current is reported beside it.'
+    Assert-Equal 'NOT_READY' $result.verdict 'A broken next-boot control set is not READY, whatever Current holds.'
+    Assert-Equal 'mana-driver-disabled:mana_bus' ($result.problems -join ';') 'The problem comes from ControlSet002.'
+    Assert-True (@($result.readWarnings | Where-Object { $_ -match 'Select\\Current names ControlSet001 but the next normal boot uses Select\\Default ControlSet002' }).Count -eq 1) 'The divergence is reported.'
+    $script:hive['Select|Default'] = [uint32]1
+    $result = Get-ManaOfflineAssessment -WindowsRoot $assessRoot
+    Assert-True ($result.verdict -eq 'READY' -and $result.controlSet -eq 'ControlSet001' -and @($result.readWarnings).Count -eq 0) 'Default equal to Current is READY without a divergence warning.'
+    $script:hive['Select|Default'] = [uint32]0
+    Assert-Equal 'ControlSet001' (Get-ManaOfflineAssessment -WindowsRoot $assessRoot).controlSet 'Default=0 means Current.'
+    $script:hive['Select|Default'] = [uint32]5
+    $result = Get-ManaOfflineAssessment -WindowsRoot $assessRoot
+    Assert-True ($result.verdict -eq 'UNKNOWN' -and @($result.readWarnings | Where-Object { $_ -match 'Select\\Default names ControlSet005' }).Count -eq 1) 'A Default naming a missing control set is UNKNOWN, never a fallback to Current.'
+    Write-Host 'PASS: the next-boot control set (Select\Default) is assessed, and a divergent Current is reported.'
+
+    # Review finding: a binary probe that fails with a non-terminating error under the default Continue preference is
+    # an incomplete read (UNKNOWN), not a missing driver.
+    $script:hive['Select|Default'] = [uint32]1
+    $script:deniedBinary = 'netvsc.sys'
+    $savedPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $result = Get-ManaOfflineAssessment -WindowsRoot $assessRoot }
+    finally { $ErrorActionPreference = $savedPreference; $script:deniedBinary = $null }
+    Assert-Equal 'UNKNOWN' $result.verdict 'An access error on the netvsc binary makes the assessment UNKNOWN.'
+    Assert-True ($result.netvsc.readError -match 'denied') 'The access error is kept as the read error.'
+    Assert-True (@($result.unknowns) -contains 'netvsc-state-unknown' -and @($result.problems) -notcontains 'synthetic-nic-driver-binary-missing') 'The binary is unknown, never reported missing.'
+    Write-Host 'PASS: a binary probe access error under ErrorActionPreference=Continue is UNKNOWN, not missing.'
 }
 finally {
-    Remove-Item Function:\Get-OfflineDriverPackage, Function:\Open-OfflineRegistryReader, Function:\Resolve-ManaServiceBinaryPath -ErrorAction SilentlyContinue
+    Remove-Item Function:\Get-OfflineDriverPackage, Function:\Open-OfflineRegistryReader, Function:\Resolve-ManaServiceBinaryPath, Function:\Test-Path -ErrorAction SilentlyContinue
     . $helperPath
+}
+
+# --- A real hive file, read through the offreg reader ------------------------------------------------
+# offreg.dll builds and saves a hive without privileges or a mount, so the reader's ReadMultiString, the
+# Select\Default selection and HardwareID matching are exercised against the real library and file format.
+if (-not (Test-Path -LiteralPath "$env:SystemRoot\System32\offreg.dll" -PathType Leaf)) {
+    Write-Host 'SKIP: offreg.dll is not available; the real-hive check needs Windows.'
+}
+else {
+    . (Join-Path $repositoryRoot 'src/windows/common/helpers/OfflineRepairCommon.ps1')
+    if (-not ('RslManaTest.HiveWriter' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace RslManaTest
+{
+    public static class HiveWriter
+    {
+        [DllImport("offreg.dll")] static extern int ORCreateHive(out IntPtr hive);
+        [DllImport("offreg.dll", CharSet = CharSet.Unicode)] static extern int ORCreateKey(IntPtr key, string subKey, string cls, uint options, IntPtr sd, out IntPtr result, out uint disposition);
+        [DllImport("offreg.dll", CharSet = CharSet.Unicode)] static extern int ORSetValue(IntPtr key, string name, uint type, byte[] data, uint size);
+        [DllImport("offreg.dll")] static extern int ORCloseKey(IntPtr key);
+        [DllImport("offreg.dll", CharSet = CharSet.Unicode)] static extern int ORSaveHive(IntPtr hive, string path, uint major, uint minor);
+        [DllImport("offreg.dll")] static extern int ORCloseHive(IntPtr hive);
+        static void Check(int r, string what) { if (r != 0) throw new System.ComponentModel.Win32Exception(r, what); }
+        // values: "key|name" -> uint (REG_DWORD), string (REG_SZ) or string[] (REG_MULTI_SZ).
+        public static void Save(string path, System.Collections.IDictionary values)
+        {
+            IntPtr hive; Check(ORCreateHive(out hive), "ORCreateHive");
+            try
+            {
+                foreach (System.Collections.DictionaryEntry e in values)
+                {
+                    string[] parts = ((string)e.Key).Split('|');
+                    IntPtr key = hive; bool owned = false;
+                    foreach (string segment in parts[0].Split('\\'))
+                    {
+                        IntPtr child; uint disposition;
+                        Check(ORCreateKey(key, segment, null, 0, IntPtr.Zero, out child, out disposition), "ORCreateKey " + segment);
+                        if (owned) ORCloseKey(key);
+                        key = child; owned = true;
+                    }
+                    byte[] data; uint type;
+                    if (e.Value is string[]) { data = Encoding.Unicode.GetBytes(string.Join("\0", (string[])e.Value) + "\0\0"); type = 7; }
+                    else if (e.Value is string) { data = Encoding.Unicode.GetBytes((string)e.Value + "\0"); type = 1; }
+                    else { data = BitConverter.GetBytes(Convert.ToUInt32(e.Value)); type = 4; }
+                    Check(ORSetValue(key, parts[1], type, data, (uint)data.Length), "ORSetValue " + e.Key);
+                    ORCloseKey(key);
+                }
+                Check(ORSaveHive(hive, path, 6, 1), "ORSaveHive");
+            }
+            finally { ORCloseHive(hive); }
+        }
+    }
+}
+'@
+    }
+    $realRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mana-win-hive-" + [guid]::NewGuid().ToString('N'))
+    try {
+        $realWindows = Join-Path $realRoot 'Windows'
+        $realStore = Join-Path $realWindows 'System32\DriverStore\FileRepository'
+        $busDir = Join-Path $realStore 'mana_bus_vf.inf_amd64_1'
+        $netDir = Join-Path $realStore 'manavf.inf_amd64_2'
+        ForEach ($dir in $busDir, $netDir, (Join-Path $realWindows 'System32\drivers'), (Join-Path $realWindows 'System32\config')) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        # The bus INF lists only the revision-specific form, which is not a prefix of the instance ID below.
+        Set-Content -LiteralPath (Join-Path $busDir 'mana_bus_vf.inf') -Value @('[Version]', 'Class = System', 'DriverVer = 01/01/2026,2.0.18.52', '[M.NTamd64]', '%D% = Bus, PCI\VEN_1414&DEV_00BA&REV_00', '[Bus.Services]', 'AddService = mana_bus, 2, BusSvc', '[BusSvc]', 'ServiceBinary = %13%\mana_bus.sys')
+        Set-Content -LiteralPath (Join-Path $netDir 'manavf.inf') -Value @('[Version]', 'Class = Net', 'DriverVer = 01/01/2026,2.0.18.52', '[M.NTamd64]', '%D% = Net, MANA_BUS\VEN_1414&ROLE_004C', '[Net.Services]', 'AddService = Mana, 2, NetSvc', '[NetSvc]', 'ServiceBinary = %13%\mana.sys')
+        Set-Content -LiteralPath (Join-Path $busDir 'mana_bus.sys') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $netDir 'mana.sys') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $realWindows 'System32\drivers\netvsc.sys') -Value 'x'
+        $vfKey = 'ControlSet002\Enum\PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00\5&a&0&0'
+        $values = [ordered]@{
+            'Select|Current'                         = [uint32]1
+            'Select|Default'                         = [uint32]2
+            # The configuration that last ran has netvsc disabled; the next boot (ControlSet002) is healthy.
+            'ControlSet001\Services\netvsc|Start'    = [uint32]4
+            'ControlSet002\Services\netvsc|Start'    = [uint32]3
+            'ControlSet002\Services\netvsc|ImagePath' = '\SystemRoot\System32\drivers\netvsc.sys'
+            "$vfKey|ConfigFlags"                     = [uint32]0x20
+            "$vfKey|HardwareID"                      = [string[]]@('PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00', 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414', 'PCI\VEN_1414&DEV_00BA&CC_020000', 'PCI\VEN_1414&DEV_00BA&CC_0200')
+            "$vfKey|CompatibleIDs"                   = [string[]]@('PCI\VEN_1414&DEV_00BA&REV_00', 'PCI\VEN_1414&DEV_00BA', 'PCI\VEN_1414&CC_020000', 'PCI\VEN_1414&CC_0200')
+        }
+        [RslManaTest.HiveWriter]::Save((Join-Path $realWindows 'System32\config\SYSTEM'), $values)
+
+        $reader = Open-OfflineRegistryReader -Path (Join-Path $realWindows 'System32\config\SYSTEM')
+        try {
+            Assert-Equal 'PCI\VEN_1414&DEV_00BA&REV_00|PCI\VEN_1414&DEV_00BA|PCI\VEN_1414&CC_020000|PCI\VEN_1414&CC_0200' ($reader.ReadMultiString($vfKey, 'CompatibleIDs') -join '|') 'ReadMultiString returns every string of a REG_MULTI_SZ value.'
+            Assert-True ($null -eq $reader.ReadMultiString($vfKey, 'LowerFilters')) 'An absent multi-string value is $null.'
+            $threw = $false
+            try { [void]$reader.ReadMultiString('ControlSet002\Services\netvsc', 'ImagePath') } catch { $threw = $_.Exception.Message -match 'not a registry multi-string' }
+            Assert-True $threw 'A value of another type is an error, never read as a multi-string.'
+        }
+        finally { $reader.Dispose() }
+
+        $result = Get-ManaOfflineAssessment -WindowsRoot $realWindows
+        Assert-Equal 'ControlSet002|ControlSet001' "$($result.controlSet)|$($result.currentControlSet)" 'The real hive is assessed in its Select\Default control set.'
+        Assert-Equal 'PCI\VEN_1414&DEV_00BA&REV_00' (@($result.manaDevices[0].hardwareIds) | Where-Object { $_ -eq 'PCI\VEN_1414&DEV_00BA&REV_00' }) 'The VF''s CompatibleIDs are read from the hive.'
+        Assert-Equal 'READY' $result.verdict "The healthy next-boot control set with a revision-matched, reinstall-flagged VF is READY (problems: $($result.problems -join ';'); unknowns: $($result.unknowns -join ';'))."
+        Write-Host 'PASS: a real offreg hive: ReadMultiString, Select\Default selection and HardwareID/CompatibleIDs matching.'
+    }
+    finally { Remove-Item -LiteralPath $realRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # --- Read-only contract against the script text ---------------------------------------------------

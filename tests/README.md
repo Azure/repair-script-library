@@ -38,8 +38,10 @@ sudo bash ./tests/test-linux-detect-mana-readiness.sh .
 
 Changes to `win-detect-mana-readiness.ps1`, `win-fix-mana-driver.ps1`, `common/helpers/ManaReadiness.ps1`,
 their `map.json` entries, or the `-ReadOnly` mode of `Get-Disk-Partitions-v3.ps1` must pass these tests from the
-repository root. The tests use a temporary driver store, an in-memory stand-in for the offreg reader, and a
-scratch `HKCU` key in place of a mounted hive, so they need no elevation; run them in Windows PowerShell 5.1 as
+repository root. The tests use a temporary driver store, an in-memory stand-in for the offreg reader, a small
+SYSTEM hive built with `offreg.dll` and read through the real reader (skipped where `offreg.dll` is absent), and a
+scratch `HKCU` key in place of a mounted hive; the hive-unload failure test runs the production `Invoke-WithHive`
+against that scratch key. They need no elevation; run them in Windows PowerShell 5.1 as
 well, because that is what runs on the repair VM.
 
 ```powershell

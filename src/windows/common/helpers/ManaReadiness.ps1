@@ -178,7 +178,8 @@ function Get-OfflineServiceState {
     try {
         if ($state.present) {
             $binary = Resolve-ManaServiceBinaryPath -WindowsRoot $WindowsRoot -ServiceName $ServiceName -ImagePath $state.imagePath
-            if ($binary) { $state.binaryPresent = [bool](Test-Path -LiteralPath $binary -PathType Leaf) }
+            # -ErrorAction Stop: an access error must reach the catch and leave the binary unknown, not missing.
+            if ($binary) { $state.binaryPresent = [bool](Test-Path -LiteralPath $binary -PathType Leaf -ErrorAction Stop) }
         }
     }
     catch {
@@ -189,15 +190,27 @@ function Get-OfflineServiceState {
 
 function Test-ManaDeviceDriverStaged {
     # True when one of $Packages lists a hardware ID that matches the device at $DevicePath (BUS\ID\instance).
-    # An INF ID matches the device ID exactly or as a prefix ending at an '&' boundary, the way PCI IDs nest.
-    Param([Parameter(Mandatory = $true)][string]$DevicePath, [AllowEmptyCollection()][object[]]$Packages = @())
+    # $DeviceIds are the device's own HardwareID and CompatibleIDs values. Plug and Play installs a driver whose INF
+    # ID equals one of them, so when they are known an INF ID must equal one exactly: PCI\VEN_1414&DEV_00BA&REV_00
+    # matches a device whose instance ID also carries SUBSYS, which no prefix of that instance ID would. Without them
+    # (an instance key that has neither value), an INF ID matches the instance's device ID exactly or as a prefix
+    # ending at an '&' boundary, the way PCI IDs nest.
+    Param(
+        [Parameter(Mandatory = $true)][string]$DevicePath,
+        [AllowEmptyCollection()][AllowNull()][string[]]$DeviceIds = @(),
+        [AllowEmptyCollection()][object[]]$Packages = @()
+    )
 
     $parts = $DevicePath.ToUpperInvariant() -split '\\'
     if ($parts.Count -lt 3) { return $false }
     $deviceId = "$($parts[0])\$($parts[1])"
+    $ids = @(@($DeviceIds) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().ToUpperInvariant() })
     ForEach ($pkg in @($Packages | Where-Object { $_ })) {
-        ForEach ($hwid in @($pkg.hardwareIds)) {
-            if ($deviceId -eq $hwid -or $deviceId.StartsWith("$hwid&")) { return $true }
+        ForEach ($hwid in @($pkg.hardwareIds | Where-Object { $_ } | ForEach-Object { "$_".ToUpperInvariant() })) {
+            if ($ids.Count) {
+                if ($deviceId -ceq $hwid -or $ids -ccontains $hwid) { return $true }
+            }
+            elseif ($deviceId -ceq $hwid -or $deviceId.StartsWith("$hwid&", [System.StringComparison]::Ordinal)) { return $true }
         }
     }
     return $false
@@ -289,7 +302,7 @@ function Get-ManaDriveAssessment {
             if ("$($device.service)" -notmatch '^[A-Za-z0-9_.-]{1,64}$') { $unknowns += "mana-device-service-invalid:$($device.path)" }
             continue
         }
-        if (Test-ManaDeviceDriverStaged -DevicePath $device.path -Packages $usable) {
+        if (Test-ManaDeviceDriverStaged -DevicePath $device.path -DeviceIds @($device.hardwareIds) -Packages $usable) {
             # A device Windows has already seen keeps its instance key. Without a driver and without the reinstall
             # flag, Plug and Play treats it as configured and never installs the driver staged for it.
             if (-not ([int]$device.configFlags -band $reinstallFlag)) { $problems += "mana-device-not-bound:$($device.path)" }
@@ -345,7 +358,8 @@ function Get-OverallVerdict {
 
 function Get-OfflineManaDevice {
     # MANA device instances Windows has already enumerated: the VF (PCI\VEN_1414&DEV_00BA) and the devices its bus
-    # driver creates (MANA_BUS\...). Each carries the bound service, if any, and its ConfigFlags.
+    # driver creates (MANA_BUS\...). Each carries the bound service, if any, its ConfigFlags, and the IDs Plug and
+    # Play matches drivers against (HardwareID then CompatibleIDs, upper-cased).
     Param([Parameter(Mandatory = $true)]$Reader, [Parameter(Mandatory = $true)][string]$ControlSet)
 
     $devices = @()
@@ -359,15 +373,40 @@ function Get-OfflineManaDevice {
                 if (-not $instance) { continue }
                 $key = "$busKey\$id\$instance"
                 $flags = $Reader.ReadDword($key, 'ConfigFlags')
+                $matchIds = @(@($Reader.ReadMultiString($key, 'HardwareID')) + @($Reader.ReadMultiString($key, 'CompatibleIDs')) |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().ToUpperInvariant() } | Select-Object -Unique)
                 $devices += [pscustomobject]@{
                     path        = "$bus\$id\$instance"
                     service     = $Reader.ReadString($key, 'Service')
                     configFlags = $(if ($null -eq $flags) { 0 } else { [int]$flags })
+                    hardwareIds = $matchIds
                 }
             }
         }
     }
     return $devices
+}
+
+function Resolve-ManaBootControlSet {
+    # The control set the next normal boot uses, and the one Select\Current names. Windows boots Select\Default unless
+    # Last Known Good is chosen, so Default is the configuration MANA readiness depends on; a Default that is absent or
+    # 0 means Current. A selection that is not a control set number (1-999) present in the hive throws, so the SYSTEM
+    # facts are unknown rather than read from a control set Windows will not boot.
+    Param([Parameter(Mandatory = $true)]$Reader)
+
+    $resolve = {
+        Param([string]$Name, $Number)
+        if ([int64]$Number -lt 1 -or [int64]$Number -gt 999) { throw "Select\$Name is $Number, not a control set number (1-999)." }
+        $set = 'ControlSet{0:D3}' -f [int64]$Number
+        if ($null -eq $Reader.GetSubKeyNames($set)) { throw "Select\$Name names $set, which is not in the SYSTEM hive." }
+        return $set
+    }
+    $current = $Reader.ReadDword('Select', 'Current')
+    if ($null -eq $current) { throw 'Select\Current is missing from the SYSTEM hive.' }
+    $currentSet = & $resolve 'Current' $current
+    $default = $Reader.ReadDword('Select', 'Default')
+    $nextBoot = $(if ($null -eq $default -or $default -eq 0) { $currentSet } else { & $resolve 'Default' $default })
+    return [pscustomobject]@{ current = $currentSet; nextBoot = $nextBoot }
 }
 
 function Get-ManaOfflineAssessment {
@@ -381,6 +420,7 @@ function Get-ManaOfflineAssessment {
         displayVersion   = $null
         architecture     = $null
         controlSet       = $null
+        currentControlSet = $null
         systemHiveRead   = $false
         netvsc           = $null
         driverStoreFound = $false
@@ -432,14 +472,15 @@ function Get-ManaOfflineAssessment {
     try {
         $system = Open-OfflineRegistryReader -Path "$WindowsRoot\System32\config\SYSTEM"
         try {
-            $current = $system.ReadDword('Select', 'Current')
-            if ($null -eq $current) { throw 'Select\Current is missing from the SYSTEM hive.' }
-            # Windows boots ControlSet001..999. Current=0 or a set that is not in the hive is not a selection this
-            # check can read, so the SYSTEM facts are unknown rather than read as missing services.
-            if ([int64]$current -lt 1 -or [int64]$current -gt 999) { throw "Select\Current is $current, not a control set number (1-999)." }
-            $controlSet = 'ControlSet{0:D3}' -f $current
-            if ($null -eq $system.GetSubKeyNames($controlSet)) { throw "Select\Current names $controlSet, which is not in the SYSTEM hive." }
+            # The SYSTEM facts come from the control set the next normal boot uses (Select\Default), which Repair
+            # also changes. A Current that differs is reported, because the running configuration was a different one.
+            $selection = Resolve-ManaBootControlSet -Reader $system
+            $controlSet = $selection.nextBoot
             $finding.controlSet = $controlSet
+            $finding.currentControlSet = $selection.current
+            if ($selection.current -ne $controlSet) {
+                $finding.readWarnings += "Select\Current names $($selection.current) but the next normal boot uses Select\Default $controlSet; $controlSet was assessed."
+            }
             $finding.architecture = $system.ReadString("$controlSet\Control\Session Manager\Environment", 'PROCESSOR_ARCHITECTURE')
             $finding.netvsc = Get-OfflineServiceState -Reader $system -ControlSet $controlSet -ServiceName 'netvsc' -WindowsRoot $WindowsRoot
             $finding.manaDevices = @(Get-OfflineManaDevice -Reader $system -ControlSet $controlSet)

@@ -39,6 +39,9 @@
 #
 #   Mode=Report (default) makes no changes and prints the plan. Mode=Repair applies it, writes a rollback
 #   manifest and a .reg export of every key it changes, and verifies the result by reassessing the disk.
+#   Registry facts are assessed and changed in the control set the next normal boot uses: Select\Default, or
+#   Select\Current when Default is unset. A Current that differs is reported. The manifest is saved after every
+#   registry write, so a failure part-way, including a hive that cannot be unloaded, still leaves a usable manifest.
 #   Mode=Rollback undoes a Repair using its manifest. The manifest records the control set Repair changed, and
 #   Rollback restores that exact control set. It accepts only the changes Repair can make: Start 4 -> 3 on a MANA
 #   service, and setting the reinstall bit or clearing the disabled bit on a MANA device, all verified against the
@@ -184,7 +187,7 @@ function Get-ManaRepairPlan {
             $incoming = @($incomingPackages)
             $device = @($devices | Where-Object { $_.path -eq $path }) | Select-Object -First 1
             if ($path -notmatch $devicePattern -or -not $device) { $blockers += "unexpected-device:$path"; continue }
-            if (-not (Test-ManaDeviceDriverStaged -DevicePath $path -Packages $incoming)) { $blockers += "no-driver-to-install:$path"; continue }
+            if (-not (Test-ManaDeviceDriverStaged -DevicePath $path -DeviceIds @($device.hardwareIds) -Packages $incoming)) { $blockers += "no-driver-to-install:$path"; continue }
             if (-not ([int]$device.configFlags -band $reinstallFlag)) { & $addFlag $device }
         }
         elseif ($problem -match '^mana-device-disabled:(.+)$') {
@@ -361,88 +364,134 @@ function Get-OfflineManaDriverEntry {
     return $entries
 }
 
+function Get-ManaNextBootControlSet {
+    # Inside a mounted SYSTEM hive: the control set the next normal boot uses, Select\Default, or Select\Current when
+    # Default is absent or 0. This is the selection Get-ManaOfflineAssessment assesses, so Repair writes the
+    # configuration it assessed. Throws when Current is not valid or Default names no control set in the hive.
+    $current = Split-Path -Path (Get-OfflineSystemRootPath -Strict) -Leaf
+    $default = Get-OfflineRegistryDword -Key 'HKLM\BROKENSYSTEM\Select' -Name 'Default'
+    if ($null -eq $default -or $default -eq 0) { return $current }
+    $name = Get-OfflineSelectedControlSetName -Name Default -Strict
+    if (-not $name) { throw "Select\Default ($default) does not name a control set in the offline SYSTEM hive." }
+    return $name
+}
+
 function Set-OfflineRegistryDword {
     # Writes DWORD values under control set $ControlSet of the offline SYSTEM hive inside one mount, and reads each
-    # back. -RequireCurrent also requires $ControlSet to be the one Select\Current boots (Repair); Rollback restores
+    # back. -RequireNextBoot also requires $ControlSet to be the one the next normal boot uses (Repair); Rollback restores
     # the control set its manifest names, whichever is current. Each change carries the value it expects to find. A
     # required change whose value differs stops everything before the first write; an Optional change whose value
     # differs is skipped and returned in Skipped. A failure after the first write does not throw: every value written
     # is in Applied, including one whose read-back failed, and the failure is in Error, so the caller can record
-    # what Rollback must undo before it stops. A change may also carry alternateFrom, a second value it accepts as
+    # what Rollback must undo before it stops. That includes a hive that cannot be unloaded after the writes: the
+    # result is built outside the mounted-hive block, so the unload error is returned in Error with the writes
+    # instead of discarding them. -Journal, when given, is called with every value written so far after each write,
+    # before the next one, so the caller can persist the rollback journal while the hive is still mounted; a
+    # journal that fails stops further writes. A change may also carry alternateFrom, a second value it accepts as
     # current (a reinstall bit Plug and Play has used). -AcceptTarget (Rollback) also accepts a value that already holds its
     # target, returned in AlreadyDone, so a Rollback can be run again after a partial failure; Repair keeps the strict
     # check.
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
-        Justification = 'Changes and BackupDirectory are used inside the Invoke-WithHive script block, which PSScriptAnalyzer cannot see through.')]
+        Justification = 'Changes, BackupDirectory and Journal are used inside the Invoke-WithHive script block, which PSScriptAnalyzer cannot see through.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
         Justification = 'Runs non-interactively under az vm repair run; Mode=Report is the dry run and every write passes Assert-OfflineTarget.')]
     Param(
         [Parameter(Mandatory = $true)][object[]]$Changes,
         [Parameter(Mandatory = $true)][string]$ControlSet,
-        [switch]$RequireCurrent,
+        [switch]$RequireNextBoot,
         [switch]$AcceptTarget,
-        [string]$BackupDirectory
+        [string]$BackupDirectory,
+        [scriptblock]$Journal
     )
 
     if ($ControlSet -notmatch $controlSetPattern) { throw "Invalid control set '$ControlSet'. No changes were made." }
-    Invoke-WithHive 'SYSTEM' {
-        $current = Get-OfflineSystemRootPath -Strict:$RequireCurrent
-        if ($RequireCurrent -and (Split-Path -Path $current -Leaf) -ne $ControlSet) {
-            throw "The offline SYSTEM hive now boots $(Split-Path -Path $current -Leaf), not the assessed $ControlSet. No changes were made."
-        }
-        $root = "$(Split-Path -Path $current -Parent)\$ControlSet"
-        if ((Get-OfflineHiveKeyState -HiveKey $root) -ne 'Present') { throw "The offline control set '$ControlSet' is not present. No changes were made." }
-        $apply = @()
-        $skipped = @()
-        $done = @()
-        ForEach ($change in $Changes) {
-            $path = "$root\$($change.key)"
-            if ((Get-OfflineHiveKeyState -HiveKey $path) -ne 'Present') { throw "The offline key '$path' is not present. No changes were made." }
-            $current = (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).$($change.name)
-            if ($null -eq $current) { $current = 0 }
-            if ($AcceptTarget -and [int]$current -eq [int]$change.to) { $done += $change; continue }
-            $expected = ([int]$current -eq [int]$change.from) -or
-                ($null -ne $change.PSObject.Properties['alternateFrom'] -and $null -ne $change.alternateFrom -and [int]$current -eq [int]$change.alternateFrom)
-            if (-not $expected) {
-                if ($change.optional) { $skipped += $change; continue }
-                throw "$($change.key)\$($change.name) is $current, expected $($change.from). No changes were made."
-            }
-            $apply += [pscustomobject]@{ change = $change; path = $path }
-        }
-        if ($BackupDirectory) {
-            ForEach ($item in $apply) {
-                $target = Join-Path $BackupDirectory (($item.change.key -replace '[\\&]', '_') + '-before.reg')
-                $output = & reg.exe export ($item.path -replace '^(HK[A-Z_]+):\\', '$1\') $target /y 2>&1
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
-                    throw "Could not back up $($item.change.key) to '$target'; no changes were made. reg export: $(($output | Out-String).Trim())"
+    # Mutated, never reassigned, inside the hive block, so its contents survive Invoke-WithHive throwing on unload.
+    $writeState = [pscustomobject]@{
+        Applied     = [System.Collections.Generic.List[object]]::new()
+        Skipped     = [System.Collections.Generic.List[object]]::new()
+        AlreadyDone = [System.Collections.Generic.List[object]]::new()
+        Error       = $null
+    }
+    try {
+        Invoke-WithHive 'SYSTEM' {
+            $current = Get-OfflineSystemRootPath -Strict:$RequireNextBoot
+            if ($RequireNextBoot) {
+                $nextBoot = Get-ManaNextBootControlSet
+                if ($nextBoot -ne $ControlSet) {
+                    throw "The offline SYSTEM hive now boots $nextBoot, not the assessed $ControlSet. No changes were made."
                 }
             }
-        }
-        $applied = [System.Collections.Generic.List[object]]::new()
-        $failure = $null
-        ForEach ($item in $apply) {
-            try {
-                [void](Assert-OfflineTarget -Path $item.path -Action "set the offline $($item.change.key)\$($item.change.name) value")
-                Set-ItemProperty -LiteralPath $item.path -Name $item.change.name -Value ([int]$item.change.to) -Type DWord -ErrorAction Stop
+            $root = "$(Split-Path -Path $current -Parent)\$ControlSet"
+            if ((Get-OfflineHiveKeyState -HiveKey $root) -ne 'Present') { throw "The offline control set '$ControlSet' is not present. No changes were made." }
+            $apply = @()
+            ForEach ($change in $Changes) {
+                $path = "$root\$($change.key)"
+                if ((Get-OfflineHiveKeyState -HiveKey $path) -ne 'Present') { throw "The offline key '$path' is not present. No changes were made." }
+                $value = (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).$($change.name)
+                if ($null -eq $value) { $value = 0 }
+                if ($AcceptTarget -and [int]$value -eq [int]$change.to) { $writeState.AlreadyDone.Add($change); continue }
+                $expected = ([int]$value -eq [int]$change.from) -or
+                    ($null -ne $change.PSObject.Properties['alternateFrom'] -and $null -ne $change.alternateFrom -and [int]$value -eq [int]$change.alternateFrom)
+                if (-not $expected) {
+                    if ($change.optional) { $writeState.Skipped.Add($change); continue }
+                    throw "$($change.key)\$($change.name) is $value, expected $($change.from). No changes were made."
+                }
+                $apply += [pscustomobject]@{ change = $change; path = $path }
             }
-            catch {
-                $failure = "Could not set $($item.change.key)\$($item.change.name): $($_.Exception.Message)"
-                Log-Warning "Could not set $($item.change.key)\$($item.change.name) after $($applied.Count) earlier change(s): $($_.Exception.Message)"
-                break
+            if ($BackupDirectory) {
+                ForEach ($item in $apply) {
+                    $target = Join-Path $BackupDirectory (($item.change.key -replace '[\\&]', '_') + '-before.reg')
+                    $output = & reg.exe export ($item.path -replace '^(HK[A-Z_]+):\\', '$1\') $target /y 2>&1
+                    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                        throw "Could not back up $($item.change.key) to '$target'; no changes were made. reg export: $(($output | Out-String).Trim())"
+                    }
+                }
             }
-            # Recorded as soon as the write succeeds, so Rollback can undo it even if the read-back below fails.
-            $applied.Add($item.change)
-            try {
-                $readBack = (Get-ItemProperty -LiteralPath $item.path -Name $item.change.name -ErrorAction Stop).$($item.change.name)
-                if ([int]$readBack -ne [int]$item.change.to) { throw "it reads $readBack after writing $($item.change.to)" }
+            ForEach ($item in $apply) {
+                try {
+                    [void](Assert-OfflineTarget -Path $item.path -Action "set the offline $($item.change.key)\$($item.change.name) value")
+                    Set-ItemProperty -LiteralPath $item.path -Name $item.change.name -Value ([int]$item.change.to) -Type DWord -ErrorAction Stop
+                }
+                catch {
+                    $writeState.Error = "Could not set $($item.change.key)\$($item.change.name): $($_.Exception.Message)"
+                    Log-Warning "Could not set $($item.change.key)\$($item.change.name) after $($writeState.Applied.Count) earlier change(s): $($_.Exception.Message)"
+                    break
+                }
+                # Recorded as soon as the write succeeds, so Rollback can undo it even if the read-back below fails.
+                $writeState.Applied.Add($item.change)
+                if ($Journal) {
+                    try { & $Journal @($writeState.Applied) }
+                    catch {
+                        $writeState.Error = "Could not record $($item.change.key)\$($item.change.name) in the rollback journal: $($_.Exception.Message)"
+                        Log-Warning "$($writeState.Error) ($($writeState.Applied.Count) change(s) written, including this one)"
+                        break
+                    }
+                }
+                try {
+                    $readBack = (Get-ItemProperty -LiteralPath $item.path -Name $item.change.name -ErrorAction Stop).$($item.change.name)
+                    if ([int]$readBack -ne [int]$item.change.to) { throw "it reads $readBack after writing $($item.change.to)" }
+                }
+                catch {
+                    $writeState.Error = "Verification failed for $($item.change.key)\$($item.change.name): $($_.Exception.Message)"
+                    Log-Warning "$($writeState.Error) ($($writeState.Applied.Count) change(s) written, including this one)"
+                    break
+                }
             }
-            catch {
-                $failure = "Verification failed for $($item.change.key)\$($item.change.name): $($_.Exception.Message)"
-                Log-Warning "$failure ($($applied.Count) change(s) written, including this one)"
-                break
-            }
-        }
-        return [pscustomobject]@{ Applied = @($applied); Skipped = $skipped; AlreadyDone = $done; Error = $failure }
+        } | Out-Null
+    }
+    catch {
+        # Nothing written: the refusal stands as thrown. Values written: return them with the error, so the caller
+        # records them for Rollback before reporting the failure.
+        if ($writeState.Applied.Count -eq 0) { throw }
+        $message = $_.Exception.Message
+        Log-Warning "The offline SYSTEM hive failed after $($writeState.Applied.Count) change(s) were written: $message"
+        $writeState.Error = $(if ($writeState.Error) { "$($writeState.Error); then: $message" } else { $message })
+    }
+    return [pscustomobject]@{
+        Applied     = @($writeState.Applied)
+        Skipped     = @($writeState.Skipped)
+        AlreadyDone = @($writeState.AlreadyDone)
+        Error       = $writeState.Error
     }
 }
 
@@ -608,7 +657,7 @@ try {
             if ($packageActions.Count) {
                 $staged = Get-ManaOfflineAssessment -WindowsRoot $windowsRoot
                 if ("$($staged.controlSet)" -ne $manifest.controlSet) {
-                    throw "The active control set changed from $($manifest.controlSet) to $($staged.controlSet) while packages were added. No registry value was changed. Roll back the added packages with Mode=Rollback BackupFile='$manifestPath'."
+                    throw "The control set the next boot uses changed from $($manifest.controlSet) to $($staged.controlSet) while packages were added. No registry value was changed. Roll back the added packages with Mode=Rollback BackupFile='$manifestPath'."
                 }
                 $registryPlan = Get-ManaRepairPlan -Assessment $staged -RepairVmArchitecture $env:PROCESSOR_ARCHITECTURE
                 if (@($registryPlan.blockers).Count) {
@@ -625,9 +674,16 @@ try {
                     elseif ($_.type -in 'ReinstallDevice', 'EnableDevice') { [pscustomobject]@{ key = "Enum\$($_.device)"; name = 'ConfigFlags'; from = $_.from; to = $_.to } }
                 })
             if ($registryChanges.Count) {
-                $result = Set-OfflineRegistryDword -Changes $registryChanges -BackupDirectory $evidenceRoot -ControlSet $manifest.controlSet -RequireCurrent
-                $manifest.registryChanges = @($result.Applied | ForEach-Object { [ordered]@{ key = $_.key; name = $_.name; before = $_.from; after = $_.to } })
-                Save-ManaManifest -Manifest $manifest -Path $manifestPath
+                # The journal persists every value written before the next write and before the hive is unloaded, so a
+                # failure after a write, including a hive that cannot be unloaded, still leaves Rollback a complete
+                # manifest.
+                $journal = {
+                    Param($Applied)
+                    $manifest.registryChanges = @($Applied | ForEach-Object { [ordered]@{ key = $_.key; name = $_.name; before = $_.from; after = $_.to } })
+                    Save-ManaManifest -Manifest $manifest -Path $manifestPath
+                }
+                $result = Set-OfflineRegistryDword -Changes $registryChanges -BackupDirectory $evidenceRoot -ControlSet $manifest.controlSet -RequireNextBoot -Journal $journal
+                & $journal @($result.Applied)
                 if ($result.Error) { throw "$($result.Error). Every value written is in the manifest; roll back with Mode=Rollback BackupFile='$manifestPath'." }
                 ForEach ($change in @($result.Applied)) { Log-Output "Set $($manifest.controlSet)\$($change.key)\$($change.name) to $($change.to) (read back)." }
             }

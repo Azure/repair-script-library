@@ -65,6 +65,14 @@ Assert-Equal "Add:manavf.inf,Add:mana_bus_vf.inf,Reinstall:$($vf.path):0:32" (Ge
 $plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems 'mana-driver-missing', "mana-device-no-driver:$($vf.path)" -Devices @($vf)) -RepairVmPackages $packages -RepairVmArchitecture 'AMD64'
 Assert-Equal 0 @($plan.blockers).Count 'A device without a driver is repairable when an added package supports its hardware ID.'
 Assert-True (@($plan.actions | Where-Object { $_.type -eq 'ReinstallDevice' -and $_.device -eq $vf.path }).Count -eq 1) 'A seen device the added packages support is flagged for reinstall.'
+# Review finding: the bus package may list only the revision-specific ID, which the device's IDs carry but its SUBSYS
+# instance ID does not start with.
+$revVf = [pscustomobject]@{ path = $vf.path; service = $null; configFlags = 0; hardwareIds = @('PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00', 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414', 'PCI\VEN_1414&DEV_00BA&REV_00', 'PCI\VEN_1414&DEV_00BA') }
+$revBus = $packages[1].PSObject.Copy(); $revBus.hardwareIds = @('PCI\VEN_1414&DEV_00BA&REV_00')
+$plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems 'mana-driver-missing', "mana-device-no-driver:$($vf.path)" -Devices @($revVf)) -RepairVmPackages @($packages[0], $revBus) -RepairVmArchitecture 'AMD64'
+Assert-Equal 0 @($plan.blockers).Count 'A package whose revision-specific ID the device lists can install its driver.'
+$plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems 'mana-driver-missing', "mana-device-no-driver:$($vf.path)" -Devices @($vf)) -RepairVmPackages @($packages[0], $revBus) -RepairVmArchitecture 'AMD64'
+Assert-True (@($plan.blockers) -contains "no-driver-to-install:$($vf.path)") 'Without the device IDs the same package cannot be shown to match, so Repair refuses.'
 
 $plan = Get-ManaRepairPlan -Assessment (New-Assessment -Problems "mana-device-not-bound:$($vf.path)" -Packages $packages -Devices @($vf)) -RepairVmArchitecture 'AMD64'
 Assert-Equal "Reinstall:$($vf.path):0:32" (Get-ActionText $plan) 'A staged driver that was never installed for a seen device only needs the reinstall flag.'
@@ -234,6 +242,21 @@ New-Item -ItemType Directory -Path $backupDir | Out-Null
 $script:gateCalls = @()
 function Invoke-WithHive { Param($Hive, [scriptblock]$ScriptBlock) & $ScriptBlock }
 function Get-OfflineSystemRootPath { Param([switch]$Strict) $scratch }   # Select\Current boots ControlSet001
+# Select\Default lives in the scratch Select key; it is absent (next boot = Current) unless a test sets it.
+function Get-OfflineRegistryDword {
+    Param($Key, $Name)
+    $value = (Microsoft.PowerShell.Management\Get-ItemProperty -LiteralPath "$scratchRoot\Select" -ErrorAction SilentlyContinue).$Name
+    if ($null -eq $value) { return $null }
+    return [uint32]$value
+}
+function Get-OfflineSelectedControlSetName {
+    Param($Name, [switch]$Strict)
+    $number = Get-OfflineRegistryDword -Key 'HKLM\BROKENSYSTEM\Select' -Name $Name
+    if (-not $number) { return $null }
+    $set = 'ControlSet{0:D3}' -f $number
+    if (Microsoft.PowerShell.Management\Test-Path -LiteralPath "$scratchRoot\$set") { return $set }
+    return $null
+}
 function Get-OfflineHiveKeyState { Param($HiveKey) if (Test-Path -LiteralPath $HiveKey) { 'Present' } else { 'Absent' } }
 function Assert-OfflineTarget { Param($Path, $Action) $script:gateCalls += $Path; $true }
 function New-Change { Param($Key, $Name, $From, $To, [switch]$Optional) [pscustomobject]@{ key = $Key; name = $Name; from = $From; to = $To; optional = [bool]$Optional } }
@@ -247,7 +270,7 @@ try {
 
     # The expected current value is a gate: a stale plan must not write anything, not even the other change.
     $threw = $false
-    try { Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change 'Services\Mana' Start 4 3)) -BackupDirectory $backupDir -ControlSet ControlSet001 -RequireCurrent | Out-Null }
+    try { Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change 'Services\Mana' Start 4 3)) -BackupDirectory $backupDir -ControlSet ControlSet001 -RequireNextBoot | Out-Null }
     catch { $threw = $_.Exception.Message -match 'expected 4' }
     Assert-True $threw 'A value that no longer matches the plan must stop the repair.'
     Assert-Equal 4 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'Nothing may be written when any required change is stale.'
@@ -258,9 +281,9 @@ try {
     catch { $threw = $_.Exception.Message -match 'not present' }
     Assert-True $threw 'A missing key must stop the repair.'
 
-    # Repair writes only the assessed control set, and only while it is the one Select\Current boots.
+    # Repair writes only the assessed control set, and only while it is the one the next normal boot uses.
     $threw = $false
-    try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 4 3) -ControlSet ControlSet002 -RequireCurrent | Out-Null }
+    try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 4 3) -ControlSet ControlSet002 -RequireNextBoot | Out-Null }
     catch { $threw = $_.Exception.Message -match 'not the assessed ControlSet002' }
     Assert-True $threw 'Repair must refuse a control set that is not the current one.'
     $threw = $false
@@ -269,7 +292,7 @@ try {
     Assert-True $threw 'A control set that does not exist must be refused.'
     Assert-Equal 0 $script:gateCalls.Count 'No write gate may be reached for a refused control set.'
 
-    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -BackupDirectory $backupDir -ControlSet ControlSet001 -RequireCurrent
+    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -BackupDirectory $backupDir -ControlSet ControlSet001 -RequireNextBoot
     Assert-Equal 3 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'The disabled service is set to demand start.'
     Assert-Equal 32 (Get-ItemProperty "$scratch\$deviceKey").ConfigFlags 'The device is flagged for reinstall.'
     Assert-Equal 2 @($result.Applied).Count 'Both changes are reported as applied.'
@@ -329,7 +352,7 @@ try {
     function Assert-OfflineTarget { Param($Path, $Action) if ($Path -like '*\Enum\*') { throw 'not the offline hive' }; $true }
     $script:warnings = @()
     function Log-Warning { Param($Message) $script:warnings += $Message }
-    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -ControlSet ControlSet001 -RequireCurrent
+    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -ControlSet ControlSet001 -RequireNextBoot
     Assert-Equal 'Services\mana_bus' (@($result.Applied).key -join ',') 'The value written before the failure is reported as applied.'
     Assert-True ($result.Error -match 'not the offline hive') 'The failure is reported instead of discarding what was written.'
     Assert-True (@($script:warnings | Where-Object { $_ -match 'after 1 earlier change' }).Count -eq 1) 'The failed write is logged with the number of changes already made.'
@@ -346,13 +369,96 @@ try {
         if ($Name -and $script:failReadBack) { throw 'simulated read-back failure' }
         Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
     }
-    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -ControlSet ControlSet001 -RequireCurrent
+    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -ControlSet ControlSet001 -RequireNextBoot
     $script:failReadBack = $false
     Remove-Item Function:\Get-ItemProperty
     Assert-Equal 3 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'The value was written before the read-back failed.'
     Assert-Equal 'Services\mana_bus' (@($result.Applied | ForEach-Object { $_.key }) -join ',') 'The written value is in Applied; nothing after the failure is written.'
     Assert-True ($result.Error -match 'simulated read-back failure') 'The read-back failure is returned to the caller.'
-    Write-Host 'PASS: registry write path (stale-plan gate, missing key, exact control set, offline-target gate, .reg backup, read-back, rollback, used reinstall flag, partial failure, failed read-back recorded, rerun Rollback, used reinstall bit).'
+
+    # Review finding: Repair writes the control set the next normal boot uses, Select\Default when it is set.
+    Set-ItemProperty -Path "$scratch2\Services\mana_bus" -Name Start -Value 4 -Type DWord
+    New-Item -Path "$scratchRoot\Select" -Force | Out-Null
+    New-ItemProperty -Path "$scratchRoot\Select" -Name Default -Value 2 -PropertyType DWord -Force | Out-Null
+    $threw = $false
+    try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 4 3) -ControlSet ControlSet001 -RequireNextBoot | Out-Null }
+    catch { $threw = $_.Exception.Message -match 'now boots ControlSet002, not the assessed ControlSet001' }
+    Assert-True $threw 'Repair refuses Select\Current when Select\Default names another control set.'
+    $result = Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 4 3) -ControlSet ControlSet002 -RequireNextBoot
+    Assert-Equal 3 (Get-ItemProperty "$scratch2\Services\mana_bus").Start 'Repair writes the next-boot control set it assessed.'
+    Set-ItemProperty -Path "$scratchRoot\Select" -Name Default -Value 5 -Type DWord
+    $threw = $false
+    try { Set-OfflineRegistryDword -Changes @(New-Change 'Services\mana_bus' Start 3 4) -ControlSet ControlSet002 -RequireNextBoot | Out-Null }
+    catch { $threw = $_.Exception.Message -match 'Select\\Default \(5\) does not name a control set' }
+    Assert-True $threw 'A Default naming a missing control set is refused, never replaced by Current.'
+    Remove-ItemProperty -Path "$scratchRoot\Select" -Name Default
+    Assert-True ($sourceText -match 'controlSet\s+= "\$\(\$before\.controlSet\)"') 'The manifest records the control set the assessment read.'
+
+    # Review finding (P1): the production Invoke-WithHive throws when it cannot confirm the hive unloaded, after the
+    # block has written. The values written must still reach the manifest on disk, and that manifest must drive Rollback.
+    $stubInvokeWithHive = ${function:Invoke-WithHive}
+    $hiveHelper = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repositoryRoot 'src/windows/common/helpers/Use-OfflineRegistryHive.ps1'), [ref]$null, [ref]$null)
+    ForEach ($fn in $hiveHelper.FindAll({ Param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Invoke-WithHive', 'ConvertTo-OfflineInertValue' }, $false)) {
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    $script:hiveState = [pscustomobject]@{ HiveLoadDepth = @{}; HiveFilePaths = @{} }
+    $script:unloadSucceeds = $false
+    $script:hiveLog = @()
+    function Get-OfflineRepairState { $script:hiveState }
+    function Get-OfflineWindowsDrive { 'F:' }
+    function Join-OfflinePath { Param($Root, $ChildPath) "$Root\$ChildPath" }
+    function ConvertTo-OfflineComparablePath { Param($Path) "$Path".ToUpperInvariant() }
+    function Get-OfflineHiveFilePath { Param($WindowsPath, $Hive) "$WindowsPath\System32\config\$Hive" }
+    function Mount-OfflineHive { Param($WindowsPath, $Hive) }
+    function Dismount-OfflineHive { Param($Hive) $script:unloadSucceeds }
+    function Add-OfflineRepairLog { Param($Level, $Message) $script:hiveLog += "$Level $Message" }
+
+    Set-ItemProperty -Path "$scratch\Services\mana_bus" -Name Start -Value 4 -Type DWord
+    Set-ItemProperty -Path "$scratch\$deviceKey" -Name ConfigFlags -Value 0 -Type DWord
+    $journalFile = Join-Path $backupDir 'mana-repair-manifest.json'
+    $manifest = [ordered]@{ schema = $manifestSchema; updatedAtUtc = $null; state = 'in-progress'; controlSet = 'ControlSet001'; guest = [ordered]@{ buildNumber = '20348'; computerName = 'g' }; addedDrivers = @(); registryChanges = @() }
+    Save-ManaManifest -Manifest $manifest -Path $journalFile
+    # The same journal Repair passes: the manifest's registryChanges are every value written so far.
+    $journal = {
+        Param($Applied)
+        $manifest.registryChanges = @($Applied | ForEach-Object { [ordered]@{ key = $_.key; name = $_.name; before = $_.from; after = $_.to } })
+        Save-ManaManifest -Manifest $manifest -Path $journalFile
+    }
+    $script:journalAtSecondWrite = $null
+    function Assert-OfflineTarget { Param($Path, $Action) if ($Path -like '*\Enum\*') { $script:journalAtSecondWrite = @((Read-ManaManifest -Path $journalFile).registryChanges).Count }; $true }
+    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -ControlSet ControlSet001 -RequireNextBoot -Journal $journal
+    Assert-Equal 2 @($result.Applied).Count 'Both writes are returned although the hive could not be unloaded.'
+    Assert-True ($result.Error -match 'Failed to confirm unload') 'The unload failure is returned as the error, not lost.'
+    Assert-Equal 1 $script:journalAtSecondWrite 'The first write is in the manifest on disk before the second write starts.'
+    $saved = Read-ManaManifest -Path $journalFile
+    Assert-Equal "Services\mana_bus|4|3,$deviceKey|0|32" (@($saved.registryChanges | ForEach-Object { "$($_.key)|$($_.before)|$($_.after)" }) -join ',') 'The persisted manifest holds every value written before the unload failed.'
+    Assert-Equal 3 (Get-ItemProperty "$scratch\Services\mana_bus").Start 'The writes really happened.'
+
+    # Rollback from that manifest, once the hive unloads again, restores both values.
+    function Assert-OfflineTarget { Param($Path, $Action) $true }
+    $script:unloadSucceeds = $true
+    $undo = @(Get-ManaRollbackRegistryChange -RegistryChanges @($saved.registryChanges))
+    $result = Set-OfflineRegistryDword -Changes $undo -ControlSet "$($saved.controlSet)" -AcceptTarget
+    Assert-True (-not $result.Error) "Rollback from the persisted manifest succeeds: $($result.Error)"
+    Assert-Equal '4|0' "$((Get-ItemProperty "$scratch\Services\mana_bus").Start)|$((Get-ItemProperty "$scratch\$deviceKey").ConfigFlags)" 'Rollback restores both values the manifest recorded.'
+
+    # Nothing written: an unload failure still throws, so a refusal is never reported as a partial write.
+    $script:unloadSucceeds = $false
+    $threw = $false
+    try { Set-OfflineRegistryDword -Changes $undo -ControlSet ControlSet001 -AcceptTarget | Out-Null } catch { $threw = $_.Exception.Message -match 'Failed to confirm unload' }
+    Assert-True $threw 'With no value written the unload failure is thrown.'
+
+    # A journal that cannot be written stops before the next value is written.
+    $script:unloadSucceeds = $true
+    $failingJournal = { Param($Applied) throw 'disk full' }
+    $result = Set-OfflineRegistryDword -Changes @((New-Change 'Services\mana_bus' Start 4 3), (New-Change $deviceKey ConfigFlags 0 32)) -ControlSet ControlSet001 -RequireNextBoot -Journal $failingJournal
+    Assert-Equal 'Services\mana_bus' (@($result.Applied | ForEach-Object { $_.key }) -join ',') 'Only the value already written is returned.'
+    Assert-True ($result.Error -match 'rollback journal.*disk full') 'The journal failure is the error.'
+    Assert-Equal 0 (Get-ItemProperty "$scratch\$deviceKey").ConfigFlags 'No value is written after the journal failed.'
+    Assert-True ($sourceText -match '(?s)-RequireNextBoot -Journal \$journal\s+& \$journal @\(\$result\.Applied\)\s+if \(\$result\.Error\)') 'Repair passes the journal and saves the final journal before reporting a failure.'
+    Set-Item -Path Function:\Invoke-WithHive -Value $stubInvokeWithHive
+    function Assert-OfflineTarget { Param($Path, $Action) $script:gateCalls += $Path; $true }
+    Write-Host 'PASS: registry write path (stale-plan gate, missing key, exact control set, offline-target gate, .reg backup, read-back, rollback, used reinstall flag, partial failure, failed read-back recorded, rerun Rollback, used reinstall bit, next-boot control set, journal kept through a failed hive unload).'
 }
 finally {
     Remove-Item -Path $scratchRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -123,6 +123,8 @@ try {
     if (@($findings | Where-Object { $_.diskReadOnly -eq $false }).Count) { $riskIndicators += 'disk-already-online-writable' }
     if (@($findings | Where-Object { @($_.mellanoxPackages).Count -and -not @($_.manaPackages).Count }).Count) { $riskIndicators += 'mellanox-driver-only' }
     if (@($findings | Where-Object { @($_.optionalDevicesWithoutDriver).Count }).Count) { $riskIndicators += 'mana-optional-device-without-driver' }
+    # The assessment used Select\Default, the next normal boot; the configuration that last ran (Current) differs.
+    if (@($findings | Where-Object { $_.currentControlSet -and $_.controlSet -and $_.currentControlSet -ne $_.controlSet }).Count) { $riskIndicators += 'control-set-default-differs-from-current' }
 
     $evidence = [ordered]@{
         schemaVersion  = '1.0'
