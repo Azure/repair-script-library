@@ -417,15 +417,29 @@ guest_read_path() {
     printf '%s' "$ROOT$out"
 }
 
+kill_chroot_processes() {
+    # Only this script's chroot commands can have their root inside the private mount; one left running (a dracut
+    # helper, for example) keeps the guest filesystem busy.
+    local p r
+    [ -n "$ROOT" ] || return 0
+    for p in /proc/[0-9]*; do
+        r=$(readlink "$p/root" 2>/dev/null) || continue
+        case "$r" in "$ROOT"|"$ROOT"/*) kill "-$1" "${p#/proc/}" 2>/dev/null || true ;; esac
+    done
+    return 0
+}
+
 cleanup_mounts() {
-    local i m failed=0
+    local i m failed=0 try
     for ((i = ${#MOUNTS[@]} - 1; i >= 0; i--)); do
         m="${MOUNTS[$i]}"
         mountpoint -q "$m" 2>/dev/null || continue
-        if ! umount "$m" 2>/dev/null; then
-            sleep 2
-            umount "$m" 2>/dev/null || { Log-Error "Could not unmount $m."; failed=1; }
-        fi
+        for try in 1 2 3 4 5 6 7 8 9 10; do
+            umount "$m" 2>/dev/null && break
+            case "$try" in 1) kill_chroot_processes TERM ;; 5) kill_chroot_processes KILL ;; esac
+            sleep 3
+        done
+        if mountpoint -q "$m" 2>/dev/null; then Log-Error "Could not unmount $m: $(fuser -vm "$m" 2>&1 | tail -n +2 | tr -s ' \n' ' ')"; failed=1; fi
     done
     MOUNTS=()
     sync

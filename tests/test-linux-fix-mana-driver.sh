@@ -223,7 +223,7 @@ new_guest() {   # $1=name -> prints loop device; root mounted at $WORK/$1.mnt
     : > "$d/net/hyperv/hv_netvsc.ko.zst"; : > "$d/scsi/hv_storvsc.ko.zst"
     printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX=""\n' > "$r/etc/default/grub"
     printf 'set default=0\nmenuentry Ubuntu {\n\tlinux\t/boot/vmlinuz-%s root=UUID=0000 ro console=ttyS0 %s\n}\n' "$KV" "${GRUB_EXTRA:-}" > "$r/boot/grub/grub.cfg"
-    copy_with_libs "$r" /bin/sh; copy_with_libs "$r" "$(command -v mv)"
+    copy_with_libs "$r" /bin/sh; copy_with_libs "$r" "$(command -v mv)"; copy_with_libs "$r" "$(command -v sleep)"
     local lines="echo \"usr/lib/modules/\$kv/kernel/drivers/net/hyperv/hv_netvsc.ko.zst\""
     [ "$storvsc" = yes ] && lines="$lines; echo \"usr/lib/modules/\$kv/kernel/drivers/scsi/hv_storvsc.ko.zst\""
     lines="$lines; for f in /etc/modprobe.d/*.conf; do [ -f \"\$f\" ] || continue; while IFS= read -r l; do echo \"conf:\$f:\$l\"; done < \"\$f\"; done"
@@ -232,7 +232,7 @@ new_guest() {   # $1=name -> prints loop device; root mounted at $WORK/$1.mnt
         printf '#!/bin/sh\nwhile IFS= read -r l; do echo "$l"; done < "$1"\n' > "$r/usr/bin/lsinitramfs"
         echo original > "$r/boot/initrd.img-$KV"
     else
-        printf '#!/bin/sh\nimg=""; kv=""; drv=""\nwhile [ $# -gt 0 ]; do case "$1" in -f) ;; --add-drivers) shift; drv="$1" ;; *) if [ -z "$img" ]; then img="$1"; else kv="$1"; fi ;; esac; shift; done\n{ echo "rebuilt drivers=$drv"; %s; } > "$img.new"; mv -f "$img.new" "$img"\n' "$lines" > "$r/usr/sbin/dracut"
+        printf '#!/bin/sh\nimg=""; kv=""; drv=""\nwhile [ $# -gt 0 ]; do case "$1" in -f) ;; --add-drivers) shift; drv="$1" ;; *) if [ -z "$img" ]; then img="$1"; else kv="$1"; fi ;; esac; shift; done\n{ echo "rebuilt drivers=$drv"; %s; } > "$img.new"; mv -f "$img.new" "$img"\nsleep 60 </dev/null >/dev/null 2>&1 &\n' "$lines" > "$r/usr/sbin/dracut"
         printf '#!/bin/sh\nwhile IFS= read -r l; do echo "$l"; done < "$1"\n' > "$r/usr/bin/lsinitrd"
         echo original > "$r/boot/initramfs-$KV.img"
     fi
@@ -368,7 +368,7 @@ setlabel "$R/boot/initramfs-$KV.img" system_u:object_r:boot_t:s0
 env_orig=$(sha256sum "$R/boot/grub2/grubenv" | cut -d' ' -f1)
 detach "$L" dracut
 run_fix "$L" Repair
-expect_eq "B repair: outcome" "$(field outcome)" "Repaired"
+expect_eq "B repair: outcome (a process left in the chroot is stopped before unmount)" "$(field outcome)" "Repaired"
 expect_in "B repair: before problem" "$(field problems)" "synthetic-driver-disabled"
 BB=$(backup_of)
 attach "$L" dracut
