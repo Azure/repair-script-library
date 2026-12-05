@@ -35,7 +35,9 @@
 #   the repair VM and copied to the same path on the guest disk, so Rollback still works if the repair VM is
 #   deleted: /var/lib/azure-vm-repair/mana-repair-<timestamp>-<id>. Rollback restores exactly the files the manifest
 #   names, only while each still holds what Repair wrote (or already holds the original, so Rollback can be run
-#   again), and refuses before any change otherwise.
+#   again), and refuses before any change otherwise. On a guest that uses SELinux, a file Repair creates (an
+#   /etc/modprobe.d override or a rebuilt initramfs) gets the label of an existing modprobe.d file or of the original
+#   image, because the repair VM cannot label it and an unlabeled file is unreadable to the confined guest services.
 #
 #   Emits one machine-readable JSON line prefixed with [MANA-REPAIR-JSON].
 #
@@ -344,6 +346,54 @@ guest_path() {
 
 sha_of() { if [ -e "$1" ]; then sha256sum "$1" | cut -d' ' -f1; else echo "-"; fi; }
 
+# --- SELinux labels -----------------------------------------------------------------------------------------
+# A file Repair creates on the repair VM (which usually has no SELinux) gets no label, and an enforcing guest then
+# denies access to it: modprobe cannot read an unlabeled /etc/modprobe.d file. Created files therefore take the label
+# of a reference file; a file rewritten in place keeps its inode and its label.
+guest_selinux() {
+    local c
+    c=$(guest_path /etc/selinux/config) || return 1
+    grep -qE '^[[:space:]]*SELINUX=(enforcing|permissive)' "$c" 2>/dev/null
+}
+
+read_label() {   # $1=repair-VM path; prints the security.selinux value, or nothing
+    if command -v getfattr >/dev/null 2>&1; then
+        getfattr -n security.selinux --only-values "$1" 2>/dev/null | tr -d '\0'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys
+try:
+    sys.stdout.write(os.getxattr(sys.argv[1], "security.selinux").rstrip(b"\0").decode())
+except OSError:
+    pass' "$1" 2>/dev/null
+    fi
+    return 0
+}
+
+write_label() {   # $1=repair-VM path $2=label
+    [[ "$2" =~ ^[a-z0-9_]+:[a-z0-9_]+:[a-z0-9_]+:s[0-9]+(-s[0-9]+)?(:c[0-9.,]+)?$ ]] || return 1
+    if command -v setfattr >/dev/null 2>&1; then
+        setfattr -n security.selinux -v "$2" "$1" 2>/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys; os.setxattr(sys.argv[1], "security.selinux", sys.argv[2].encode() + b"\0")' "$1" "$2" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+copy_label() {   # $1=reference repair-VM path $2=target repair-VM path $3=guest path of the target
+    local label
+    guest_selinux || return 0
+    label=$(read_label "$1")
+    if [ -z "$label" ]; then
+        Log-Warning "The guest uses SELinux but no label could be read for $3; run 'restorecon -v $3' on the guest after it boots."
+    elif write_label "$2" "$label"; then
+        Log-Output "Labeled $3 $label for SELinux."
+    else
+        Log-Warning "Could not set the SELinux label of $3 (no setfattr or python3 on the repair VM); run 'restorecon -v $3' on the guest after it boots."
+    fi
+    return 0
+}
+
 # The repair-VM path of the file guest path $1 refers to, following links the way the guest would but never leaving
 # the guest: an absolute link restarts at the guest root and ".." stops there. For reading only; writes use guest_path.
 guest_read_path() {
@@ -541,6 +591,14 @@ fix_modprobe_rules() {
         comment_modprobe_rules "$host" "$staged" "$targets" || { ERROR_TEXT="Could not edit $file."; return 1; }
         if cmp -s "$host" "$staged"; then ERROR_TEXT="No '$targets' directive found in $file to comment out."; return 1; fi
         apply_file "$target" "$staged" || return 1
+        if [ "$target" != "$file" ]; then
+            # The override takes the label of a file already in /etc/modprobe.d, or else of the vendor file.
+            local ref="" f2
+            for f2 in "$ROOT"/etc/modprobe.d/*.conf; do
+                [ -f "$f2" ] && [ ! -L "$f2" ] && [ "$f2" != "$existing" ] && { ref="$f2"; break; }
+            done
+            copy_label "${ref:-$host}" "$existing" "$target"
+        fi
         MODPROBE_CHANGED=1
     done
 }
@@ -604,6 +662,8 @@ rebuild_initramfs() {
     else ERROR_TEXT="The guest has neither update-initramfs nor dracut."; return 1
     fi
     # Journal the image first: the backup is the image the guest boots today.
+    local image_label=""
+    image_label=$(read_label "$(guest_path "$image")")
     journal_change "$image" "rebuilt" || { ERROR_TEXT="Could not back up $image."; return 1; }
     Log-Output "Rebuilding the initramfs of kernel $kernel with $tool in a chroot."
     if [ "$tool" = "update-initramfs" ]; then
@@ -627,6 +687,11 @@ rebuild_initramfs() {
             ERROR_TEXT="The rebuilt $image is missing the $m storage driver."; restore_image "$image"; return 1
         fi
     done
+    # The rebuilt image is a new file: it takes the original image's label.
+    if guest_selinux; then
+        if [ -n "$image_label" ] && write_label "$host" "$image_label"; then Log-Output "Labeled $image $image_label for SELinux."
+        else Log-Warning "Could not set the SELinux label of $image; run 'restorecon -v $image' on the guest after it boots."; fi
+    fi
     # Record what was written now that it exists.
     MANIFEST_ENTRIES=$(printf '%s' "$MANIFEST_ENTRIES" | awk -F'\t' -v OFS='\t' -v g="$image" -v s="$(sha_of "$host")" '$2 == g && $5 == "rebuilt" { $5 = s } { print }')$'\n'
     write_manifest in-progress
