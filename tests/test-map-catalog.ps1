@@ -62,6 +62,13 @@ Assert-True ($manaDetector[0].description -match '--run-on-repair') `
 Assert-True ($manaDetector[0].description -match 'Makes no changes') `
     'The MANA detector description must state that it is read-only.'
 
+$manaFix = @($catalog | Where-Object id -eq 'linux-fix-mana-driver')
+Assert-True ($manaFix.Count -eq 1) 'linux-fix-mana-driver must be registered exactly once.'
+Assert-True ($manaFix[0].path -eq 'src/linux/linux-fix-mana-driver.sh') 'linux-fix-mana-driver must point at the Linux MANA repair script.'
+Assert-True ($manaFix[0].description -match '--run-on-repair') 'The MANA repair changes an attached offline disk, so its description must say --run-on-repair.'
+Assert-True ($manaFix[0].description -match 'Report makes no changes' -and $manaFix[0].description -match 'Rollback') `
+    'The MANA repair description must state that Report is the default and that Rollback exists.'
+
 $windowsDetector = @($catalog | Where-Object id -eq 'win-detect-nvme-readiness')
 Assert-True ($windowsDetector[0].description -match 'Hyper-V generation') `
     'The Windows detector description must say that it reports the Hyper-V generation.'
