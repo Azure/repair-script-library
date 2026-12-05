@@ -223,16 +223,16 @@ new_guest() {   # $1=name -> prints loop device; root mounted at $WORK/$1.mnt
     : > "$d/net/hyperv/hv_netvsc.ko.zst"; : > "$d/scsi/hv_storvsc.ko.zst"
     printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX=""\n' > "$r/etc/default/grub"
     printf 'set default=0\nmenuentry Ubuntu {\n\tlinux\t/boot/vmlinuz-%s root=UUID=0000 ro console=ttyS0 %s\n}\n' "$KV" "${GRUB_EXTRA:-}" > "$r/boot/grub/grub.cfg"
-    copy_with_libs "$r" /bin/sh
+    copy_with_libs "$r" /bin/sh; copy_with_libs "$r" "$(command -v mv)"
     local lines="echo \"usr/lib/modules/\$kv/kernel/drivers/net/hyperv/hv_netvsc.ko.zst\""
     [ "$storvsc" = yes ] && lines="$lines; echo \"usr/lib/modules/\$kv/kernel/drivers/scsi/hv_storvsc.ko.zst\""
     lines="$lines; for f in /etc/modprobe.d/*.conf; do [ -f \"\$f\" ] || continue; while IFS= read -r l; do echo \"conf:\$f:\$l\"; done < \"\$f\"; done"
     if [ "$flavour" = ubuntu ]; then
-        printf '#!/bin/sh\nkv=""\nwhile [ $# -gt 0 ]; do case "$1" in -k) shift; kv="$1" ;; esac; shift; done\n{ echo rebuilt; %s; } > "/boot/initrd.img-$kv"\n' "$lines" > "$r/usr/sbin/update-initramfs"
+        printf '#!/bin/sh\nkv=""\nwhile [ $# -gt 0 ]; do case "$1" in -k) shift; kv="$1" ;; esac; shift; done\n{ echo rebuilt; %s; } > "/boot/initrd.img-$kv.new"; mv -f "/boot/initrd.img-$kv.new" "/boot/initrd.img-$kv"\n' "$lines" > "$r/usr/sbin/update-initramfs"
         printf '#!/bin/sh\nwhile IFS= read -r l; do echo "$l"; done < "$1"\n' > "$r/usr/bin/lsinitramfs"
         echo original > "$r/boot/initrd.img-$KV"
     else
-        printf '#!/bin/sh\nimg=""; kv=""; drv=""\nwhile [ $# -gt 0 ]; do case "$1" in -f) ;; --add-drivers) shift; drv="$1" ;; *) if [ -z "$img" ]; then img="$1"; else kv="$1"; fi ;; esac; shift; done\n{ echo "rebuilt drivers=$drv"; %s; } > "$img"\n' "$lines" > "$r/usr/sbin/dracut"
+        printf '#!/bin/sh\nimg=""; kv=""; drv=""\nwhile [ $# -gt 0 ]; do case "$1" in -f) ;; --add-drivers) shift; drv="$1" ;; *) if [ -z "$img" ]; then img="$1"; else kv="$1"; fi ;; esac; shift; done\n{ echo "rebuilt drivers=$drv"; %s; } > "$img.new"; mv -f "$img.new" "$img"\n' "$lines" > "$r/usr/sbin/dracut"
         printf '#!/bin/sh\nwhile IFS= read -r l; do echo "$l"; done < "$1"\n' > "$r/usr/bin/lsinitrd"
         echo original > "$r/boot/initramfs-$KV.img"
     fi
@@ -355,6 +355,16 @@ printf 'title AlmaLinux\nversion %s\nlinux /vmlinuz-%s\ninitrd /initramfs-%s.img
 body=$(printf '# GRUB Environment Block\nsaved_entry=alma-%s\nkernelopts=root=UUID=0000 ro modprobe.blacklist=hv-netvsc console=ttyS0\n' "$KV")
 { printf '%s\n' "$body"; head -c $((1024 - ${#body} - 1)) /dev/zero | tr '\0' '#'; } > "$R/boot/grub2/grubenv"
 printf 'blacklist hv_netvsc\n' > "$R/etc/modprobe.d/no-netvsc.conf"
+mkdir -p "$R/usr/lib/modprobe.d"; printf 'options e2e_dummy flag=1\ninstall hv_netvsc /bin/false\n' > "$R/usr/lib/modprobe.d/vendor.conf"
+# An enforcing SELinux guest: the existing files carry labels the repair VM itself cannot assign.
+mkdir -p "$R/etc/selinux"; printf 'SELINUX=enforcing\nSELINUXTYPE=targeted\n' > "$R/etc/selinux/config"
+setlabel() { python3 -c 'import os, sys; os.setxattr(sys.argv[1], "security.selinux", sys.argv[2].encode() + b"\0")' "$1" "$2"; }
+getlabel() { python3 -c 'import os, sys
+try: print(os.getxattr(sys.argv[1], "security.selinux").rstrip(b"\0").decode())
+except OSError: print("none")' "$1"; }
+setlabel "$R/etc/modprobe.d/no-netvsc.conf" system_u:object_r:modules_conf_t:s0
+setlabel "$R/usr/lib/modprobe.d/vendor.conf" system_u:object_r:lib_t:s0
+setlabel "$R/boot/initramfs-$KV.img" system_u:object_r:boot_t:s0
 env_orig=$(sha256sum "$R/boot/grub2/grubenv" | cut -d' ' -f1)
 detach "$L" dracut
 run_fix "$L" Repair
@@ -366,12 +376,16 @@ expect_eq "B repair: grubenv still 1024 bytes" "$(stat -c %s "$R/boot/grub2/grub
 expect_eq "B repair: kernelopts fixed" "$(grep '^kernelopts=' "$R/boot/grub2/grubenv")" "kernelopts=root=UUID=0000 ro console=ttyS0"
 expect_in "B repair: dracut got the storage drivers" "$(head -n1 "$R/boot/initramfs-$KV.img")" "drivers=hv_storvsc hv_netvsc"
 expect_in "B repair: rule commented" "$(cat "$R/etc/modprobe.d/no-netvsc.conf")" "# linux-fix-mana-driver: blacklist hv_netvsc"
+expect_eq "B repair: SELinux label kept on the file edited in place" "$(getlabel "$R/etc/modprobe.d/no-netvsc.conf")" "system_u:object_r:modules_conf_t:s0"
+expect_eq "B repair: created override labeled like the /etc/modprobe.d files" "$(getlabel "$R/etc/modprobe.d/vendor.conf")" "system_u:object_r:modules_conf_t:s0"
+expect_eq "B repair: rebuilt initramfs keeps the original image's label" "$(getlabel "$R/boot/initramfs-$KV.img")" "system_u:object_r:boot_t:s0"
 detach "$L" dracut
 run_fix "$L" Rollback "backup=$BB"
 expect_eq "B rollback: outcome" "$(field outcome)" "RolledBack"
 attach "$L" dracut
 expect_eq "B rollback: grubenv byte-identical" "$(sha256sum "$R/boot/grub2/grubenv" | cut -d' ' -f1)" "$env_orig"
 expect_eq "B rollback: original initramfs back" "$(cat "$R/boot/initramfs-$KV.img")" "original"
+[ -e "$R/etc/modprobe.d/vendor.conf" ]; check "B rollback: override removed" $((1 - $?)) "override still present"
 detach "$L" dracut
 losetup -d "$L"
 
