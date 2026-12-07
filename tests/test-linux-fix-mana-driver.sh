@@ -175,18 +175,29 @@ EOF
     MODE=Report; parse_parameters Rollback backup=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123/manifest.tsv; rc=$?
     expect_eq "params: manifest path accepted" "$rc:$BACKUP_DIR" "0:/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123"
     parse_parameters 'x;rm'; rc=$?; expect_eq "params: unknown token refused" "$rc" "1"
-    # What the script receives from az vm repair run: _process_bash_parameters (vm-repair repair_utils.py) passes only
-    # the text after '=' of a name=value token that does not start with '++'.
-    cli_args() { local a; for a in "$@"; do case "$a" in ++*) printf '%s\n' "${a#++}" ;; *=*) printf '%s\n' "${a#*=}" ;; *) printf '%s\n' "$a" ;; esac; done; }
-    mapfile -t cli < <(cli_args Rollback backup=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123)
-    MODE=Report; BACKUP_DIR=""; parse_parameters "${cli[@]}"; rc=$?
-    expect_eq "params: documented Rollback backup=<dir> works through az vm repair run" "$rc:$MODE:$BACKUP_DIR" "0:Rollback:/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123"
-    mapfile -t cli < <(cli_args Rollback ++backup=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123)
-    MODE=Report; BACKUP_DIR=""; parse_parameters "${cli[@]}"; rc=$?
-    expect_eq "params: ++backup= works through az vm repair run" "$rc:$BACKUP_DIR" "0:/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123"
-    mapfile -t cli < <(cli_args mode=Repair)
-    MODE=Report; parse_parameters "${cli[@]}"; expect_eq "params: mode=Repair through az vm repair run" "$MODE" "Repair"
-    MODE=Report; parse_parameters Rollback /var/lib/azure-vm-repair/../../etc; rc=$?; expect_eq "params: bare path outside the pattern refused" "$rc" "1"
+    # What the script receives from az vm repair run. _process_bash_parameters (vm-repair repair_utils.py) passes only
+    # the text after '=' of a name=value token that does not start with '++', and joins the tokens with spaces into one
+    # Run Command value, which the Linux agent exports unquoted: a value with a space never reaches the script.
+    through_cli() {   # prints the script's arguments, or fails as Run Command would
+        local a out=""
+        for a in "$@"; do case "$a" in ++*) a="${a#++}" ;; *=*) a="${a#*=}" ;; esac; out="${out:+$out }$a"; done
+        case "$out" in *' '*) return 1 ;; esac
+        printf '%s\n' "$out"
+    }
+    D=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123
+    through_cli Rollback "backup=$D" >/dev/null; rc=$?
+    expect_eq "params: two tokens cannot pass through az vm repair run (why rollback=<dir> is one token)" "$rc" "1"
+    MODE=Report; BACKUP_DIR=""; parse_parameters "$(through_cli "rollback=$D")"; rc=$?
+    expect_eq "params: documented rollback=<dir> works through az vm repair run" "$rc:$MODE:$BACKUP_DIR" "0:Rollback:$D"
+    MODE=Report; BACKUP_DIR=""; parse_parameters "rollback=$D"; rc=$?
+    expect_eq "params: rollback=<dir> run directly" "$rc:$MODE:$BACKUP_DIR" "0:Rollback:$D"
+    MODE=Report; BACKUP_DIR=""; DEVICE=""; parse_parameters "$(through_cli "rollback=$D,/dev/sdc")"; rc=$?
+    expect_eq "params: rollback with a device through az vm repair run" "$rc:$MODE:$BACKUP_DIR:$DEVICE" "0:Rollback:$D:/dev/sdc"
+    MODE=Report; BACKUP_DIR=""; DEVICE=""; parse_parameters "$(through_cli Repair,/dev/sdc)"; rc=$?
+    expect_eq "params: Repair,/dev/sdc through az vm repair run" "$rc:$MODE:$DEVICE" "0:Repair:/dev/sdc"
+    MODE=Report; parse_parameters "$(through_cli mode=Repair)"; expect_eq "params: mode=Repair through az vm repair run" "$MODE" "Repair"
+    MODE=Report; BACKUP_DIR=""; parse_parameters Repair "$D"; rc=$?; expect_eq "params: backup directory with Repair refused" "$rc" "1"
+    MODE=Report; BACKUP_DIR=""; parse_parameters /var/lib/azure-vm-repair/../../etc; rc=$?; expect_eq "params: bare path outside the pattern refused" "$rc" "1"
 
     # --- repair VM's own devices -----------------------------------------------------------------------------
     own=$(device_stack /); rc=$?
@@ -454,7 +465,7 @@ expect_eq "B repair: SELinux label kept on the file edited in place" "$(getlabel
 expect_eq "B repair: created override labeled like the /etc/modprobe.d files" "$(getlabel "$R/etc/modprobe.d/vendor.conf")" "system_u:object_r:modules_conf_t:s0"
 expect_eq "B repair: rebuilt initramfs keeps the original image's label" "$(getlabel "$R/boot/initramfs-$KV.img")" "system_u:object_r:boot_t:s0"
 detach "$L" dracut
-run_fix "$L" Rollback "backup=$BB"
+run_fix "$L" "rollback=$BB"
 expect_eq "B rollback: outcome" "$(field outcome)" "RolledBack"
 attach "$L" dracut
 expect_eq "B rollback: grubenv byte-identical" "$(sha256sum "$R/boot/grub2/grubenv" | cut -d' ' -f1)" "$env_orig"
@@ -470,7 +481,7 @@ detach "$L" nostor
 run_fix "$L" Repair
 expect_eq "C bad image: Repair fails" "$RC" "1"
 expect_in "C bad image: names the driver" "$(field error)" "missing the hv_storvsc storage driver"
-expect_in "C bad image: gives the rollback command" "$(field error)" "Rollback backup="
+expect_in "C bad image: gives the rollback command" "$(field error)" "--parameters rollback="
 attach "$L" nostor
 expect_eq "C bad image: original image restored at once" "$(cat "$R/boot/initrd.img-$KV")" "original"
 detach "$L" nostor
@@ -528,8 +539,8 @@ expect_eq "G usrmerge: override keeps the vendor options" "$(grep -c '^options h
 expect_eq "G usrmerge: vendor file untouched" "$(sha256sum "$R/usr/lib/modprobe.d/vendor.conf" | cut -d' ' -f1)" "$vendor_orig"
 [ -L "$R/lib" ]; check "G usrmerge: /lib is still a link" $? "/lib replaced"
 detach "$L" usrmerge
-run_fix "$L" Rollback "$GB"
-expect_eq "G usrmerge: rollback with the bare directory az vm repair run passes" "$(field outcome)" "RolledBack"
+run_fix "$L" "$GB"
+expect_eq "G usrmerge: rollback with the bare directory az vm repair run passes for rollback=<dir>" "$(field outcome)" "RolledBack"
 losetup -d "$L"
 
 # --- Case H: mana built into the kernel: its rules are reported, never changed --------------------------------

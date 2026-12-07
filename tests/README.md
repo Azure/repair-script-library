@@ -63,7 +63,7 @@ Rollback from the copy on the guest disk, a tampered file, a rebuilt initramfs m
 without mana, and a rule file that is a symbolic link. It also covers the refusals that must leave the guest unchanged
 (a linked rule file next to a regular one, a linked grub defaults file, a linked initramfs), quoted
 `module_blacklist="…"` values, an EFI system partition that fstab does not name, and the parameters as
-`az vm repair run` passes them (`backup=<dir>` arrives as the bare directory). The initramfs rebuild runs in a real chroot against a copied
+`az vm repair run` passes them (one space-free token: `rollback=<dir>` arrives as the bare directory). The initramfs rebuild runs in a real chroot against a copied
 `/bin/sh` and stand-in `update-initramfs`, `dracut`, `lsinitramfs` and `lsinitrd`. Test-created directories under
 `/var/lib/azure-vm-repair` are removed afterwards.
 

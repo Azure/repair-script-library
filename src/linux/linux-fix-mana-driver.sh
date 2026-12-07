@@ -51,11 +51,14 @@
 #   Emits one machine-readable JSON line prefixed with [MANA-REPAIR-JSON].
 #
 # .PARAMETERS (positional, any order)
-#   Report | Repair | Rollback           Mode. Default Report.
-#   backup=<directory> | <directory>     Rollback: the mana-repair-... directory Repair printed.
+#   Report | Repair                      Mode. Default Report.
+#   rollback=<directory>                 Rollback from the mana-repair-... directory Repair printed. The directory alone
+#                                        (what az vm repair run passes for rollback=<directory>) also means Rollback.
 #   /dev/sdX                             Optional device override for the attached OS disk.
-#   Pass them as: --parameters Repair   or   --parameters Rollback backup=/var/lib/azure-vm-repair/mana-repair-...
-#   (az vm repair run passes only the text after '=' of a name=value token, so the bare directory is accepted too.)
+#   az vm repair run passes a Linux script's parameters as one value that must not contain spaces, so give one token,
+#   or several joined by commas:
+#     --parameters Repair      --parameters rollback=/var/lib/azure-vm-repair/mana-repair-...      --parameters Repair,/dev/sdc
+#   Run directly, "Rollback backup=<directory>" is accepted as well.
 #
 # .EXAMPLE
 #   az vm repair run -g MyRG -n MyVM --run-id linux-fix-mana-driver --run-on-repair --parameters Repair --verbose
@@ -88,24 +91,35 @@ GUIDANCE=""
 # Parameters
 # ---------------------------------------------------------------------------------------------------------------
 parse_parameters() {
-    local arg lower
+    local arg lower explicit_mode=0 part
+    local -a tokens=() parts
+    # az vm repair run hands a Linux script its parameters as one Run Command value, which must not contain spaces, so
+    # several parameters can also be given as one comma-separated token.
     for arg in "$@"; do
+        IFS=',' read -r -a parts <<< "$arg"
+        for part in "${parts[@]}"; do tokens+=("$part"); done
+    done
+    for arg in "${tokens[@]}"; do
         lower="${arg,,}"
         case "$lower" in
-            report|mode=report) MODE="Report" ;;
-            repair|mode=repair) MODE="Repair" ;;
-            rollback|mode=rollback) MODE="Rollback" ;;
+            report|mode=report) MODE="Report"; explicit_mode=1 ;;
+            repair|mode=repair) MODE="Repair"; explicit_mode=1 ;;
+            rollback|mode=rollback) MODE="Rollback"; explicit_mode=1 ;;
+            rollback=*) MODE="Rollback"; explicit_mode=1; BACKUP_DIR="${arg#*=}"; BACKUP_DIR="${BACKUP_DIR%/}"; BACKUP_DIR="${BACKUP_DIR%/manifest.tsv}" ;;
             backup=*|backupfile=*|backupdir=*) BACKUP_DIR="${arg#*=}"; BACKUP_DIR="${BACKUP_DIR%/}"; BACKUP_DIR="${BACKUP_DIR%/manifest.tsv}" ;;
-            # az vm repair run turns backup=<directory> into <directory>.
+            # az vm repair run turns rollback=<directory> into <directory>.
             "$STATE_ROOT"/*) BACKUP_DIR="${arg%/}"; BACKUP_DIR="${BACKUP_DIR%/manifest.tsv}" ;;
             /dev/*) DEVICE="$arg" ;;
             '') ;;
-            *) ERROR_TEXT="Unknown parameter '$arg'. Use Report, Repair or Rollback, backup=<directory> (or the directory alone), or a /dev device."; return 1 ;;
+            *) ERROR_TEXT="Unknown parameter '$arg'. Use Report, Repair, rollback=<directory> or a /dev device."; return 1 ;;
         esac
     done
+    # A backup directory on its own means Rollback.
+    if [ -n "$BACKUP_DIR" ] && [ "$explicit_mode" -eq 0 ]; then MODE="Rollback"; fi
+    if [ -n "$BACKUP_DIR" ] && [ "$MODE" != "Rollback" ]; then ERROR_TEXT="A backup directory is used only by Rollback, not $MODE."; return 1; fi
     if [ -n "$DEVICE" ] && ! [[ "$DEVICE" =~ ^/dev/[A-Za-z0-9/_-]+$ ]]; then ERROR_TEXT="Invalid device '$DEVICE'."; return 1; fi
     if [ "$MODE" = "Rollback" ] && ! [[ "$BACKUP_DIR" =~ $BACKUP_PATTERN ]]; then
-        ERROR_TEXT="Rollback needs backup=<directory> naming the $STATE_ROOT/mana-repair-<timestamp>-<id> directory Repair printed. Got '$BACKUP_DIR'."
+        ERROR_TEXT="Rollback needs rollback=<directory> naming the $STATE_ROOT/mana-repair-<timestamp>-<id> directory Repair printed. Got '$BACKUP_DIR'."
         return 1
     fi
     return 0
@@ -1051,7 +1065,7 @@ main() {
     [ "$ok" -eq 1 ] && [ "$MODPROBE_CHANGED" -eq 1 ] && { rebuild_initramfs || ok=0; }
     if [ "$ok" -eq 1 ]; then write_manifest applied || ok=0; fi
     cleanup_mounts || { ok=0; ERROR_TEXT="${ERROR_TEXT:+$ERROR_TEXT; }could not unmount the guest disk"; }
-    local rollback_hint="Roll back with: --parameters Rollback backup=$BACKUP_DIR"
+    local rollback_hint="Roll back with: --parameters rollback=$BACKUP_DIR"
     [ "$GUEST_COPY_INCOMPLETE" -eq 1 ] && rollback_hint="$rollback_hint (on this repair VM: the copy on the guest disk is incomplete)"
     if [ "$ok" -ne 1 ]; then
         ERROR_TEXT="$ERROR_TEXT Every change made is in the manifest. $rollback_hint"
