@@ -58,6 +58,11 @@ expect_not_in() { case "$2" in *"$3"*) check "$1" 1 "[$3] unexpectedly in [$2]" 
     comment_modprobe_rules "$F/m.conf" "$F/m2.out" 'blacklist hv_netvsc'
     expect_eq "modprobe: hyphenated name matched" "$(grep -c '^# linux-fix-mana-driver: blacklist hv-netvsc' "$F/m2.out")" "1"
     expect_eq "modprobe: comment line unchanged" "$(head -n1 "$F/m.out")" "# keep this"
+    # modprobe joins a backslash-continued line with the next before reading the directive.
+    printf '%s\n' 'blacklist \' 'mana' 'options \' 'mana foo=1' 'blacklist mlx5_core' > "$F/cont.conf"
+    comment_modprobe_rules "$F/cont.conf" "$F/cont.out" 'blacklist mana'
+    expect_eq "modprobe: module name on the continued line commented on both lines" "$(sed -n 1,2p "$F/cont.out" | grep -c '^# linux-fix-mana-driver:')" "2"
+    expect_eq "modprobe: continued options line untouched" "$(sed -n 3,4p "$F/cont.out")" $'options \\\nmana foo=1'
 
     # --- kernel command line -------------------------------------------------------------------------
     cat > "$F/c.in" <<'EOF'
@@ -80,6 +85,25 @@ EOF
     strip_cmdline_file "$F/c.in" "$F/c2.out" "hv_netvsc;"
     expect_eq "cmdline: hv-netvsc removed as hv_netvsc" "$(sed -n 4p "$F/c2.out")" $'\tlinux\t/boot/vmlinuz-6.8 root=UUID=1 ro modprobe.blacklist=mana xmodule_blacklist=mana'
     expect_eq "cmdline: module_blacklist needs the exact name" "$(sed -n 3p "$F/c2.out")" "$(sed -n 3p "$F/c.in")"
+    # Quoted values: grub.cfg/BLS "a,b", single quotes, and the \"a,b\" escaped inside /etc/default/grub.
+    cat > "$F/q.in" <<'EOF'
+	linux	/boot/vmlinuz-6.8 ro module_blacklist="foo,mana" quiet
+	linux	/boot/vmlinuz-6.8 ro module_blacklist="mana" quiet
+options root=UUID=1 ro modprobe.blacklist='mana,bar'
+GRUB_CMDLINE_LINUX="ro module_blacklist=\"foo,mana\" quiet"
+GRUB_CMDLINE_LINUX="ro module_blacklist=\"mana\""
+EOF
+    strip_cmdline_file "$F/q.in" "$F/q.out" "mana;"; rc=$?
+    expect_eq "cmdline quoted: transform succeeds" "$rc" "0"
+    expect_eq "cmdline quoted: double quotes kept, other module kept, ro intact" "$(sed -n 1p "$F/q.out")" $'\tlinux\t/boot/vmlinuz-6.8 ro module_blacklist="foo" quiet'
+    expect_eq "cmdline quoted: emptied argument dropped" "$(sed -n 2p "$F/q.out")" $'\tlinux\t/boot/vmlinuz-6.8 ro quiet'
+    expect_eq "cmdline quoted: single quotes" "$(sed -n 3p "$F/q.out")" "options root=UUID=1 ro modprobe.blacklist='bar'"
+    expect_eq "cmdline quoted: escaped quotes in grub defaults" "$(sed -n 4p "$F/q.out")" 'GRUB_CMDLINE_LINUX="ro module_blacklist=\"foo\" quiet"'
+    expect_eq "cmdline quoted: escaped quotes emptied" "$(sed -n 5p "$F/q.out")" 'GRUB_CMDLINE_LINUX="ro"'
+    printf '\tlinux\t/boot/vmlinuz-6.8 ro module_blacklist="foo,mana quiet\n' > "$F/u.in"
+    strip_cmdline_file "$F/u.in" "$F/u.out" "mana;"; rc=$?
+    expect_eq "cmdline quoted: unterminated quote refused" "$rc" "1"
+    expect_eq "cmdline_modules: escaped quotes read" "$(cmdline_modules 'ro module_blacklist=\"foo,mana\"' mana)" "mana"
 
     # --- grubenv ---------------------------------------------------------------------------------------
     { printf '# GRUB Environment Block\nsaved_entry=abc-5.14\nkernelopts=root=UUID=1 ro module_blacklist=mana crashkernel=auto\nboot_success=0\n'; } > "$F/env.body"
@@ -128,7 +152,16 @@ EOF
     missing_driver_guidance "$json"
     expect_in "guidance: apt command" "$GUIDANCE" "apt-get install -y linux-azure"
     expect_in "guidance: minimum kernel" "$GUIDANCE" "5.15.0-1096.105"
-    expect_in "guidance: installed kernel with mana" "$GUIDANCE" "Installed kernel 5.15.0-1000-azure already includes mana"
+    expect_in "guidance: installed kernel with mana" "$GUIDANCE" "Installed kernel 5.15.0-1000-azure already includes it"
+    # Only hv_netvsc missing: the message names it, and a kernel without hv_netvsc is never suggested.
+    K3='{"version":"6.8.0-2-azure","mana":"present-module","hvNetvsc":"missing"},{"version":"6.8.0-1-azure","mana":"present-module","hvNetvsc":"missing"},{"version":"6.8.0-0-azure","mana":"missing","hvNetvsc":"present-module"}'
+    json=$(ev NOT_READY 'synthetic-driver-missing;' '' '' ubuntu 24.04 "$K3" '' | sed 's/"newestKernel":"[^"]*"/"newestKernel":"6.8.0-2-azure"/')
+    missing_driver_guidance "$json"
+    expect_in "guidance: hv_netvsc named" "$GUIDANCE" "has no hv_netvsc (synthetic network) driver"
+    expect_not_in "guidance: not described as missing mana" "$GUIDANCE" "has no MANA driver"
+    expect_in "guidance: kernel with hv_netvsc suggested" "$GUIDANCE" "Installed kernel 6.8.0-0-azure already includes it"
+    expect_not_in "guidance: kernel without hv_netvsc not suggested" "$GUIDANCE" "6.8.0-1-azure"
+    expect_not_in "guidance: no Accelerated Networking advice for hv_netvsc" "$GUIDANCE" "turn off Accelerated Networking"
     missing_driver_guidance "$(ev NOT_READY 'mana-driver-missing;' '' '' sles 15-SP6 "$K1" '')"
     expect_in "guidance: SLES" "$GUIDANCE" "zypper install -y kernel-azure"
     missing_driver_guidance "$(ev NOT_READY 'mana-driver-missing;' '' '' almalinux 9.6 "$K1" '')"
@@ -142,6 +175,31 @@ EOF
     MODE=Report; parse_parameters Rollback backup=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123/manifest.tsv; rc=$?
     expect_eq "params: manifest path accepted" "$rc:$BACKUP_DIR" "0:/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123"
     parse_parameters 'x;rm'; rc=$?; expect_eq "params: unknown token refused" "$rc" "1"
+    # What the script receives from az vm repair run: _process_bash_parameters (vm-repair repair_utils.py) passes only
+    # the text after '=' of a name=value token that does not start with '++'.
+    cli_args() { local a; for a in "$@"; do case "$a" in ++*) printf '%s\n' "${a#++}" ;; *=*) printf '%s\n' "${a#*=}" ;; *) printf '%s\n' "$a" ;; esac; done; }
+    mapfile -t cli < <(cli_args Rollback backup=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123)
+    MODE=Report; BACKUP_DIR=""; parse_parameters "${cli[@]}"; rc=$?
+    expect_eq "params: documented Rollback backup=<dir> works through az vm repair run" "$rc:$MODE:$BACKUP_DIR" "0:Rollback:/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123"
+    mapfile -t cli < <(cli_args Rollback ++backup=/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123)
+    MODE=Report; BACKUP_DIR=""; parse_parameters "${cli[@]}"; rc=$?
+    expect_eq "params: ++backup= works through az vm repair run" "$rc:$BACKUP_DIR" "0:/var/lib/azure-vm-repair/mana-repair-20261204120000-abc123"
+    mapfile -t cli < <(cli_args mode=Repair)
+    MODE=Report; parse_parameters "${cli[@]}"; expect_eq "params: mode=Repair through az vm repair run" "$MODE" "Repair"
+    MODE=Report; parse_parameters Rollback /var/lib/azure-vm-repair/../../etc; rc=$?; expect_eq "params: bare path outside the pattern refused" "$rc" "1"
+
+    # --- repair VM's own devices -----------------------------------------------------------------------------
+    own=$(device_stack /); rc=$?
+    expect_eq "device_stack: the repair VM's root device is identified" "$rc:$([ -n "$own" ] && echo found)" "0:found"
+
+    # --- atomic replace --------------------------------------------------------------------------------------
+    ROOT="$F/noselinux"; mkdir -p "$ROOT"
+    printf 'original\n' > "$F/r.conf"; chmod 0640 "$F/r.conf"; printf 'new\n' > "$F/r.new"
+    replace_file "$F/r.conf" "$F/r.new"; rc=$?
+    expect_eq "replace_file: content replaced, mode kept" "$rc:$(cat "$F/r.conf"):$(stat -c %a "$F/r.conf")" "0:new:640"
+    replace_file "$F/r.conf" "$F/does-not-exist"; rc=$?
+    expect_eq "replace_file: failed write leaves the file whole" "$rc:$(cat "$F/r.conf")" "1:new"
+    expect_eq "replace_file: no temporary file left" "$(find "$F" -maxdepth 1 -name '*mana-fix-*' | wc -l)" "0"
 
     # --- guest paths and manifests -------------------------------------------------------------------------
     ROOT="$F/root"; mkdir -p "$ROOT/etc/modprobe.d" "$ROOT/boot/grub" "$F/elsewhere"
@@ -175,6 +233,19 @@ EOF
     check_manifest "$F/manifest.tsv" "$F" >/dev/null; rc=$?; expect_eq "manifest: deleting a boot file refused" "$rc" "1"
     mk "$MANIFEST_SCHEMA" u1 "modified	/boot/grub/grub.cfg	001.bak	$S_NEW	$S_NEW"
     check_manifest "$F/manifest.tsv" "$F" >/dev/null; rc=$?; expect_eq "manifest: backup hash mismatch refused" "$rc" "1"
+    expect_in "manifest: altered backup named as altered" "$ERROR_TEXT" "was altered"
+    # A guest-disk copy where Repair skipped a large backup for lack of space: refused as a whole, with the reason.
+    mk "$MANIFEST_SCHEMA" u1 "modified	/boot/grub/grub.cfg	001.bak	$S_OLD	$S_NEW" "modified	/boot/initrd.img-6.8	009.bak	$S_OLD	rebuilt"
+    check_manifest "$F/manifest.tsv" "$F" >/dev/null; rc=$?
+    expect_eq "manifest: missing backup refused" "$rc" "1"
+    expect_in "manifest: missing backup explained" "$ERROR_TEXT" "009.bak of /boot/initrd.img-6.8 is not in"
+    # An initramfs that cannot be put back keeps its journal entry, so Rollback still restores it.
+    BACKUP_DIR="$F/bk"; mkdir -p "$BACKUP_DIR"; GUEST_BACKUP=""; ERROR_TEXT="dracut failed."
+    MANIFEST_ENTRIES="modified	/boot/initrd.img-6.8	009.bak	$S_OLD	rebuilt"$'\n'
+    restore_image /boot/initrd.img-6.8 ""; rc=$?
+    expect_eq "restore_image: failure reported" "$rc" "1"
+    expect_in "restore_image: journal entry kept" "$MANIFEST_ENTRIES" "/boot/initrd.img-6.8	009.bak"
+    expect_in "restore_image: explained" "$ERROR_TEXT" "is restored by Rollback"
     echo edited > "$ROOT/boot/grub/grub.cfg"
     mk "$MANIFEST_SCHEMA" u1 "modified	/boot/grub/grub.cfg	001.bak	$S_OLD	$S_NEW"
     check_manifest "$F/manifest.tsv" "$F" >/dev/null; rc=$?; expect_eq "manifest: file changed after Repair refused" "$rc" "1"
@@ -208,10 +279,13 @@ copy_with_libs() {   # $1=root $2=binary
 new_guest() {   # $1=name -> prints loop device; root mounted at $WORK/$1.mnt
     local name=$1 flavour=${2:-ubuntu} storvsc=${3:-yes} img="$WORK/$1.img" loop r
     truncate -s 300M "$img"
-    printf 'label: gpt\n,,L\n' | sfdisk -q "$img" >/dev/null
+    # ESP=1 adds a second, vfat EFI system partition that fstab does not name.
+    if [ "${ESP:-0}" = 1 ]; then printf 'label: gpt\n,250M,L\n,,U\n' | sfdisk -q "$img" >/dev/null
+    else printf 'label: gpt\n,,L\n' | sfdisk -q "$img" >/dev/null; fi
     loop=$(losetup -fP --show "$img")
     udevadm settle 2>/dev/null || true
     mkfs.ext4 -q -F "${loop}p1"
+    [ "${ESP:-0}" = 1 ] && mkfs.vfat "${loop}p2" >/dev/null 2>&1
     udevadm trigger "${loop}p1" 2>/dev/null; udevadm settle 2>/dev/null || true
     r="$WORK/$name.mnt"; mkdir -p "$r"; mount "${loop}p1" "$r"
     mkdir -p "$r/etc/modprobe.d" "$r/etc/default" "$r/boot/grub" "$r/dev" "$r/proc" "$r/sys" "$r/var/lib" "$r/usr/sbin" "$r/usr/bin" "$r/tmp"
@@ -454,8 +528,8 @@ expect_eq "G usrmerge: override keeps the vendor options" "$(grep -c '^options h
 expect_eq "G usrmerge: vendor file untouched" "$(sha256sum "$R/usr/lib/modprobe.d/vendor.conf" | cut -d' ' -f1)" "$vendor_orig"
 [ -L "$R/lib" ]; check "G usrmerge: /lib is still a link" $? "/lib replaced"
 detach "$L" usrmerge
-run_fix "$L" Rollback "backup=$GB"
-expect_eq "G usrmerge: rollback" "$(field outcome)" "RolledBack"
+run_fix "$L" Rollback "$GB"
+expect_eq "G usrmerge: rollback with the bare directory az vm repair run passes" "$(field outcome)" "RolledBack"
 losetup -d "$L"
 
 # --- Case H: mana built into the kernel: its rules are reported, never changed --------------------------------
@@ -471,6 +545,89 @@ expect_in "H built-in: explained" "$OUT" "NOT CHANGED (no effect: the driver is 
 attach "$L" builtin
 expect_eq "H built-in: rule left in place" "$(cat "$R/etc/modprobe.d/m.conf")" "blacklist mana"
 detach "$L" builtin
+losetup -d "$L"
+
+# --- Case I: a symlinked rule file is refused before the regular one is touched ------------------------------
+L=$(new_guest twofiles ubuntu yes); R="$WORK/twofiles.mnt"
+printf 'blacklist mana\n' > "$R/etc/modprobe.d/a.conf"
+mkdir -p "$R/etc/modprobe.d.real"; printf 'blacklist mana\n' > "$R/etc/modprobe.d.real/z.conf"; ln -s ../modprobe.d.real/z.conf "$R/etc/modprobe.d/z.conf"
+detach "$L" twofiles
+run_fix "$L" Repair
+expect_eq "I symlink with a regular file: refused" "$(field outcome)" "Refused"
+expect_in "I symlink with a regular file: names the link" "$(field error)" "symbolic link"
+attach "$L" twofiles
+expect_eq "I symlink with a regular file: regular file untouched" "$(cat "$R/etc/modprobe.d/a.conf")" "blacklist mana"
+[ -e "$R/var/lib/azure-vm-repair" ]; check "I symlink with a regular file: no backup written to the guest" $((1 - $?)) "backup dir created"
+detach "$L" twofiles
+losetup -d "$L"
+
+# --- Case J: quoted module_blacklist in grub.cfg ---------------------------------------------------------------
+L=$(GRUB_EXTRA='module_blacklist="foo,mana"' new_guest quoted ubuntu yes); R="$WORK/quoted.mnt"
+detach "$L" quoted
+run_fix "$L" Repair
+expect_eq "J quoted: outcome" "$(field outcome)" "Repaired"
+attach "$L" quoted
+expect_in "J quoted: only mana removed, quotes and ro kept" "$(cat "$R/boot/grub/grub.cfg")" ' ro console=ttyS0 module_blacklist="foo"'
+detach "$L" quoted
+losetup -d "$L"
+
+# --- Case K: RHEL-style UEFI disk: grub.cfg and grubenv on an EFI partition fstab does not name, ---------------
+# /boot/grub2/grubenv a link to it.
+L=$(ESP=1 new_guest esp dracut yes); R="$WORK/esp.mnt"
+printf 'ID="almalinux"\nVERSION_ID="8.10"\n' > "$R/etc/os-release"
+rm -f "$R/boot/grub/grub.cfg"; rmdir "$R/boot/grub"; mkdir -p "$R/boot/grub2" "$R/boot/loader/entries" "$R/boot/efi" "$WORK/esp.efi"
+printf 'title AlmaLinux\nversion %s\nlinux /vmlinuz-%s\ninitrd /initramfs-%s.img\noptions $kernelopts\nid alma-%s\n' "$KV" "$KV" "$KV" "$KV" > "$R/boot/loader/entries/alma-$KV.conf"
+ln -s ../efi/EFI/almalinux/grubenv "$R/boot/grub2/grubenv"
+mount "${L}p2" "$WORK/esp.efi"; mkdir -p "$WORK/esp.efi/EFI/almalinux"
+printf 'set default="${saved_entry}"\nload_env -f ${config_directory}/grubenv\nblscfg\n' > "$WORK/esp.efi/EFI/almalinux/grub.cfg"
+body=$(printf '# GRUB Environment Block\nsaved_entry=alma-%s\nkernelopts=root=UUID=0000 ro modprobe.blacklist=hv-netvsc console=ttyS0\n' "$KV")
+{ printf '%s\n' "$body"; head -c $((1024 - ${#body} - 1)) /dev/zero | tr '\0' '#'; } > "$WORK/esp.efi/EFI/almalinux/grubenv"
+esp_env_orig=$(sha256sum "$WORK/esp.efi/EFI/almalinux/grubenv" | cut -d' ' -f1)
+umount "$WORK/esp.efi"
+detach "$L" esp
+run_fix "$L" Repair
+expect_eq "K EFI without fstab: outcome" "$(field outcome)" "Repaired"
+expect_in "K EFI without fstab: partition mounted" "$OUT" "Mounted the EFI system partition"
+KB=$(backup_of)
+mount "${L}p2" "$WORK/esp.efi"
+expect_eq "K EFI without fstab: grubenv on the ESP fixed" "$(grep '^kernelopts=' "$WORK/esp.efi/EFI/almalinux/grubenv")" "kernelopts=root=UUID=0000 ro console=ttyS0"
+expect_eq "K EFI without fstab: still 1024 bytes" "$(stat -c %s "$WORK/esp.efi/EFI/almalinux/grubenv")" "1024"
+umount "$WORK/esp.efi"
+attach "$L" esp
+[ -L "$R/boot/grub2/grubenv" ]; check "K EFI without fstab: /boot/grub2/grubenv still a link" $? "link replaced"
+detach "$L" esp
+run_fix "$L" Rollback "backup=$KB"
+expect_eq "K EFI without fstab: rollback" "$(field outcome)" "RolledBack"
+mount "${L}p2" "$WORK/esp.efi"
+expect_eq "K EFI without fstab: grubenv byte-identical after rollback" "$(sha256sum "$WORK/esp.efi/EFI/almalinux/grubenv" | cut -d' ' -f1)" "$esp_env_orig"
+umount "$WORK/esp.efi"
+losetup -d "$L"
+
+# --- Case L: a linked grub defaults file Repair does not edit: refused, nothing written ------------------------
+L=$(GRUB_EXTRA='module_blacklist=mana' new_guest linkdef ubuntu yes); R="$WORK/linkdef.mnt"
+printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX="module_blacklist=mana"\n' > "$R/etc/default/grub.custom"
+rm -f "$R/etc/default/grub"; ln -s grub.custom "$R/etc/default/grub"
+cfg_orig=$(sha256sum "$R/boot/grub/grub.cfg" | cut -d' ' -f1)
+detach "$L" linkdef
+run_fix "$L" Repair
+expect_eq "L linked defaults: refused" "$(field outcome)" "Refused"
+expect_in "L linked defaults: names the target" "$(field error)" "/etc/default/grub links to /etc/default/grub.custom"
+attach "$L" linkdef
+expect_eq "L linked defaults: grub.cfg untouched" "$(sha256sum "$R/boot/grub/grub.cfg" | cut -d' ' -f1)" "$cfg_orig"
+detach "$L" linkdef
+losetup -d "$L"
+
+# --- Case M: the boot initramfs is a link: refused before the rule is changed ----------------------------------
+L=$(new_guest linkimg ubuntu yes); R="$WORK/linkimg.mnt"
+printf 'blacklist mana\n' > "$R/etc/modprobe.d/m.conf"
+mv "$R/boot/initrd.img-$KV" "$R/boot/real-initrd.img"; ln -s real-initrd.img "$R/boot/initrd.img-$KV"
+detach "$L" linkimg
+run_fix "$L" Repair
+expect_eq "M linked initramfs: refused" "$(field outcome)" "Refused"
+expect_in "M linked initramfs: explained" "$(field error)" "reached through a symbolic link"
+attach "$L" linkimg
+expect_eq "M linked initramfs: rule untouched" "$(cat "$R/etc/modprobe.d/m.conf")" "blacklist mana"
+detach "$L" linkimg
 losetup -d "$L"
 
 rm -rf "$WORK"

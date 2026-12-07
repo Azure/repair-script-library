@@ -60,7 +60,10 @@ Changes to `linux-fix-mana-driver.sh` or its `map.json` entry must also pass its
 WSL, with both gawk and mawk (put a directory whose `awk` links to `mawk` first on `PATH` for the second run). It
 builds loop-device disks and runs the script end to end: Report, Repair, Rollback, Rollback again, Repair again,
 Rollback from the copy on the guest disk, a tampered file, a rebuilt initramfs missing its storage driver, a kernel
-without mana, and a rule file that is a symbolic link. The initramfs rebuild runs in a real chroot against a copied
+without mana, and a rule file that is a symbolic link. It also covers the refusals that must leave the guest unchanged
+(a linked rule file next to a regular one, a linked grub defaults file, a linked initramfs), quoted
+`module_blacklist="…"` values, an EFI system partition that fstab does not name, and the parameters as
+`az vm repair run` passes them (`backup=<dir>` arrives as the bare directory). The initramfs rebuild runs in a real chroot against a copied
 `/bin/sh` and stand-in `update-initramfs`, `dracut`, `lsinitramfs` and `lsinitrd`. Test-created directories under
 `/var/lib/azure-vm-repair` are removed afterwards.
 

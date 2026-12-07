@@ -30,22 +30,32 @@
 #   is reported as NOT CHANGED and left alone. An assessment with unknowns, an LVM or encrypted disk, or a rule this
 #   script does not recognise makes Repair refuse before any change.
 #
-#   Mode Report (default) changes nothing and prints the plan. Repair backs up every file before changing it and
-#   writes a rollback manifest (manifest.tsv) that is saved before each write. The backups and the manifest are kept on
-#   the repair VM and copied to the same path on the guest disk, so Rollback still works if the repair VM is
-#   deleted: /var/lib/azure-vm-repair/mana-repair-<timestamp>-<id>. Rollback restores exactly the files the manifest
-#   names, only while each still holds what Repair wrote (or already holds the original, so Rollback can be run
-#   again), and refuses before any change otherwise. On a guest that uses SELinux, a file Repair creates (an
-#   /etc/modprobe.d override or a rebuilt initramfs) gets the label of an existing modprobe.d file or of the original
-#   image, because the repair VM cannot label it and an unlabeled file is unreadable to the confined guest services.
+#   Mode Report (default) changes nothing and prints the plan. Repair first works out and checks every change, writing
+#   nothing until all of them can be made: a rule or boot file reached through a symbolic link, a linked boot source it
+#   does not edit, or a value it cannot parse makes it refuse with the guest unchanged. It then backs up every file
+#   before changing it, writes a rollback manifest (manifest.tsv) that is saved before each write, and replaces each
+#   file through a temporary file and a rename, so a failed write never leaves a file half written. The backups and
+#   the manifest are kept on the repair VM and copied to the same path on the guest disk when it has room, so Rollback
+#   still works if the repair VM is deleted: /var/lib/azure-vm-repair/mana-repair-<timestamp>-<id>. Rollback restores
+#   exactly the files the manifest names, only while each still holds what Repair wrote (or already holds the
+#   original, so Rollback can be run again), and refuses before any change otherwise, including when a backup is
+#   missing from the copy it uses. On a guest that uses SELinux, every file Repair writes keeps or gets the label of
+#   the file it replaces (a created /etc/modprobe.d override gets the label of an existing modprobe.d file), because
+#   the repair VM cannot label it and an unlabeled file is unreadable to the confined guest services.
+#
+#   Only the repair VM's attached data disk is changed: a partition that shares any device (disk, LVM or RAID) with
+#   the repair VM's own root, /boot or /boot/efi is refused, as is a run where the repair VM's root cannot be
+#   identified. The guest's /boot/efi is mounted from fstab, or else from the disk's only EFI system partition, the
+#   same one the assessment reads.
 #
 #   Emits one machine-readable JSON line prefixed with [MANA-REPAIR-JSON].
 #
 # .PARAMETERS (positional, any order)
 #   Report | Repair | Rollback           Mode. Default Report.
-#   backup=<directory>                   Rollback: the mana-repair-... directory Repair printed.
+#   backup=<directory> | <directory>     Rollback: the mana-repair-... directory Repair printed.
 #   /dev/sdX                             Optional device override for the attached OS disk.
 #   Pass them as: --parameters Repair   or   --parameters Rollback backup=/var/lib/azure-vm-repair/mana-repair-...
+#   (az vm repair run passes only the text after '=' of a name=value token, so the bare directory is accepted too.)
 #
 # .EXAMPLE
 #   az vm repair run -g MyRG -n MyVM --run-id linux-fix-mana-driver --run-on-repair --parameters Repair --verbose
@@ -86,9 +96,11 @@ parse_parameters() {
             repair|mode=repair) MODE="Repair" ;;
             rollback|mode=rollback) MODE="Rollback" ;;
             backup=*|backupfile=*|backupdir=*) BACKUP_DIR="${arg#*=}"; BACKUP_DIR="${BACKUP_DIR%/}"; BACKUP_DIR="${BACKUP_DIR%/manifest.tsv}" ;;
+            # az vm repair run turns backup=<directory> into <directory>.
+            "$STATE_ROOT"/*) BACKUP_DIR="${arg%/}"; BACKUP_DIR="${BACKUP_DIR%/manifest.tsv}" ;;
             /dev/*) DEVICE="$arg" ;;
             '') ;;
-            *) ERROR_TEXT="Unknown parameter '$arg'. Use Report, Repair or Rollback, backup=<directory>, or a /dev device."; return 1 ;;
+            *) ERROR_TEXT="Unknown parameter '$arg'. Use Report, Repair or Rollback, backup=<directory> (or the directory alone), or a /dev device."; return 1 ;;
         esac
     done
     if [ -n "$DEVICE" ] && ! [[ "$DEVICE" =~ ^/dev/[A-Za-z0-9/_-]+$ ]]; then ERROR_TEXT="Invalid device '$DEVICE'."; return 1; fi
@@ -113,8 +125,8 @@ json_escape() {
 json_field() { printf '%s' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" | head -n1; }
 json_bool() { printf '%s' "$2" | sed -n "s/.*\"$1\":\(true\|false\).*/\1/p" | head -n1; }
 os_version() { printf '%s' "$1" | sed -n 's/.*"os":{[^}]*"version":"\([^"]*\)".*/\1/p' | head -n1; }
-# "<kernel> <mana-status>" for each installed kernel.
-kernel_list() { printf '%s' "$1" | grep -o '{"version":"[^"]*","mana":"[^"]*"' | sed 's/{"version":"\([^"]*\)","mana":"\([^"]*\)"/\1 \2/' || true; }
+# "<kernel> <mana-status> <hv_netvsc-status>" for each installed kernel.
+kernel_list() { printf '%s' "$1" | grep -o '{"version":"[^"]*","mana":"[^"]*","hvNetvsc":"[^"]*"' | sed 's/{"version":"\([^"]*\)","mana":"\([^"]*\)","hvNetvsc":"\([^"]*\)"/\1 \2 \3/' || true; }
 
 run_detector() {   # $1=label; sets DET_JSON
     local out
@@ -210,13 +222,14 @@ plan_repair() {   # $1=evidence JSON
     return 0
 }
 
-# Prints the modules of $2 that kernel-argument text $1 blocks (one word per argument; quoting is not interpreted).
+# Prints the modules of $2 that kernel-argument text $1 blocks (one word per argument; quotes and the backslashes that
+# escape them in /etc/default/grub are removed).
 cmdline_modules() {
     local token list module target="$2"
     for token in $1; do
         case "$token" in
-            module_blacklist=*) list="${token#module_blacklist=}"; list="${list//[\"\']/}" ;;
-            modprobe.blacklist=*) list="${token#modprobe.blacklist=}"; list="${list//[\"\']/}"; list="${list//-/_}" ;;
+            module_blacklist=*) list="${token#module_blacklist=}"; list="${list//[\"\'\\]/}" ;;
+            modprobe.blacklist=*) list="${token#modprobe.blacklist=}"; list="${list//[\"\'\\]/}"; list="${list//-/_}" ;;
             *) continue ;;
         esac
         for module in ${list//,/ }; do [ "$module" = "$target" ] && echo "$module"; done
@@ -224,14 +237,23 @@ cmdline_modules() {
     return 0
 }
 
-# Clear, copyable next steps for a kernel without the mana (or hv_netvsc) driver.
+# Clear, copyable next steps for a newest kernel without the mana or hv_netvsc driver, from the problems reported.
 missing_driver_guidance() {   # $1=evidence JSON
-    local json="$1" distro version kernels newest k status alt="" cmd minimum=""
+    local json="$1" distro version kernels newest k mana netvsc alt="" cmd minimum="" problems need_mana=0 need_netvsc=0 names
     distro=$(json_field distro "$json"); version=$(os_version "$json"); newest=$(json_field newestKernel "$json")
+    problems=$(json_field problems "$json")
+    [[ "$problems" == *mana-driver-missing* ]] && need_mana=1
+    [[ "$problems" == *synthetic-driver-missing* ]] && need_netvsc=1
+    if [ "$need_mana" -eq 1 ] && [ "$need_netvsc" -eq 1 ]; then names="mana or hv_netvsc driver"
+    elif [ "$need_netvsc" -eq 1 ]; then names="hv_netvsc (synthetic network) driver"
+    else names="MANA driver"; fi
     kernels=$(kernel_list "$json")
-    while read -r k status; do
-        [ -n "$k" ] || continue
-        [ "$k" != "$newest" ] && [[ "$status" == present-* ]] && alt="$k"
+    # Another installed kernel is suggested only when it has every driver the newest one lacks.
+    while read -r k mana netvsc; do
+        { [ -n "$k" ] && [ "$k" != "$newest" ]; } || continue
+        [ "$need_mana" -eq 0 ] || [[ "$mana" == present-* ]] || continue
+        [ "$need_netvsc" -eq 0 ] || [[ "$netvsc" == present-* ]] || continue
+        alt="$k"
     done <<< "$kernels"
     case "$distro" in
         ubuntu)
@@ -245,11 +267,16 @@ missing_driver_guidance() {   # $1=evidence JSON
         azurelinux|mariner) cmd="sudo tdnf -y update kernel" ;;
         *) cmd="update the kernel with the distribution's package manager" ;;
     esac
-    GUIDANCE="The newest kernel ($newest) has no MANA driver, so no configuration change can make this disk ready for MANA hosts."
+    GUIDANCE="The newest kernel ($newest) has no $names, so no configuration change can make this disk ready for MANA hosts."
     if [ -n "$alt" ]; then
-        GUIDANCE="$GUIDANCE Installed kernel $alt already includes mana; booting it is the fastest fix (set it as the GRUB default)."
+        GUIDANCE="$GUIDANCE Installed kernel $alt already includes it; booting it is the fastest fix (set it as the GRUB default)."
     fi
-    GUIDANCE="$GUIDANCE To install a kernel with MANA support: resize the VM to a size with a Mellanox adapter (for example a v5 size) or turn off Accelerated Networking, start it, run: $cmd ; reboot, confirm 'find /lib/modules/\$(uname -r) -name \"mana.ko*\"' finds the driver, then move back to the MANA size."
+    if [ "$need_netvsc" -eq 1 ]; then
+        # Without hv_netvsc the VM has no network on any size, so the kernel cannot be installed from inside the VM.
+        GUIDANCE="$GUIDANCE Without hv_netvsc the VM has no network on any VM size: install the distribution's Azure kernel into this disk from a chroot on the repair VM ($cmd), or from the serial console with local packages, then confirm 'find /lib/modules/<kernel> -name \"hv_netvsc.ko*\"' finds the driver."
+    else
+        GUIDANCE="$GUIDANCE To install a kernel with MANA support: resize the VM to a size with a Mellanox adapter (for example a v5 size) or turn off Accelerated Networking, start it, run: $cmd ; reboot, confirm 'find /lib/modules/\$(uname -r) -name \"mana.ko*\"' finds the driver, then move back to the MANA size."
+    fi
     [ -n "$minimum" ] && GUIDANCE="$GUIDANCE Minimum recommended kernel for $distro $version: $minimum."
     GUIDANCE="$GUIDANCE Kernel requirements: https://learn.microsoft.com/azure/virtual-network/accelerated-networking-overview"
 }
@@ -258,43 +285,55 @@ missing_driver_guidance() {   # $1=evidence JSON
 # File transforms (pure: input file -> output file)
 # ---------------------------------------------------------------------------------------------------------------
 # Comments out the "<directive> <module>" directives listed in $3 ("directive module" per line, module names with
-# underscores) in modprobe file $1, writing $2. A backslash-continued directive is commented on every physical line.
+# underscores) in modprobe file $1, writing $2. A backslash-continued line is joined to the next before it is matched,
+# as modprobe reads it, and a matching directive is commented on every physical line.
 comment_modprobe_rules() {
     awk -v targets="$3" -v mark="$COMMENT_MARK" '
         BEGIN { n = split(targets, t, "\n"); for (i = 1; i <= n; i++) if (t[i] != "") want[t[i]] = 1 }
-        {
-            line = $0
-            if (cont) { print mark " " line; cont = (line ~ /\\$/); next }
-            if (line ~ /^[ \t]*#/) { print line; next }
-            split(line, f, /[ \t]+/)
+        function flush(   f, k, d, m, i) {
+            if (np == 0) return
+            split(joined, f, /[ \t]+/)
             k = (f[1] == "") ? 2 : 1
             d = f[k]; m = f[k + 1]; gsub(/-/, "_", m)
-            if ((d == "blacklist" || d == "install") && ((d " " m) in want)) { print mark " " line; cont = (line ~ /\\$/); next }
-            print line
-        }' "$1" > "$2"
+            hit = (joined !~ /^[ \t]*#/) && (d == "blacklist" || d == "install") && ((d " " m) in want)
+            for (i = 1; i <= np; i++) print (hit ? mark " " phys[i] : phys[i])
+            np = 0; joined = ""
+        }
+        {
+            phys[++np] = $0
+            if ($0 ~ /\\$/) { joined = joined substr($0, 1, length($0) - 1); next }
+            joined = joined $0
+            flush()
+        }
+        END { flush() }' "$1" > "$2"
 }
 
 # Removes the modules in $3 (";"-separated) from every module_blacklist= and modprobe.blacklist= argument in text
-# file $1, writing $2. An argument left empty is dropped with one adjacent blank. Comment lines are kept as they are.
+# file $1, writing $2. A quoted value ("a,b", 'a,b' or the \"a,b\" of /etc/default/grub) keeps its quotes. An argument
+# left empty is dropped with one adjacent blank. Comment lines are kept as they are. Fails, writing nothing usable, on
+# an argument whose value it cannot delimit (an unterminated quote), rather than guess.
 strip_cmdline_file() {
     awk -v mods="$3" '
         BEGIN { n = split(mods, a, ";"); for (i = 1; i <= n; i++) if (a[i] != "") drop[a[i]] = 1 }
-        function fix(tok,   key, list, n, p, i, out, m) {
-            key = substr(tok, 1, index(tok, "=") - 1); list = substr(tok, index(tok, "=") + 1)
+        function fix(tok,   key, list, q, n, p, i, out, m) {
+            key = substr(tok, 1, index(tok, "=") - 1); list = substr(tok, index(tok, "=") + 1); q = ""
+            if (substr(list, 1, 2) == "\\\"") { q = "\\\""; list = substr(list, 3, length(list) - 4) }
+            else if (substr(list, 1, 1) == "\"" || substr(list, 1, 1) == "\047") { q = substr(list, 1, 1); list = substr(list, 2, length(list) - 2) }
             n = split(list, p, ","); out = ""
             for (i = 1; i <= n; i++) {
                 m = p[i]; if (key == "modprobe.blacklist") gsub(/-/, "_", m)
                 if (p[i] == "" || (m in drop)) continue
                 out = (out == "") ? p[i] : out "," p[i]
             }
-            return (out == "") ? "" : key "=" out
+            return (out == "") ? "" : key "=" q out q
         }
         /^[ \t]*#/ { print; next }
         {
             line = $0; res = ""
-            while (match(line, /(module_blacklist|modprobe\.blacklist)=[^ \t"\047\\]*/)) {
+            while (match(line, /(module_blacklist|modprobe\.blacklist)=(\\"[^"\\]*\\"|"[^"]*"|\047[^\047]*\047|[^ \t"\047\\]*)/)) {
                 pre = substr(line, 1, RSTART - 1); tok = substr(line, RSTART, RLENGTH); rest = substr(line, RSTART + RLENGTH)
                 if (pre != "" && pre !~ /[ \t"\047=]$/) { res = res pre tok; line = rest; continue }
+                if (tok ~ /=$/ && rest ~ /^["\047\\]/) bad = 1
                 new = fix(tok)
                 if (new == "") {
                     if (pre ~ /[ \t]$/) pre = substr(pre, 1, length(pre) - 1)
@@ -303,7 +342,8 @@ strip_cmdline_file() {
                 res = res pre new; line = rest
             }
             print res line
-        }' "$1" > "$2"
+        }
+        END { exit bad }' "$1" > "$2"
 }
 
 # grubenv is a fixed 1024-byte block: a header line, name=value lines, then # padding. Applies strip_cmdline_file to
@@ -317,7 +357,7 @@ strip_cmdline_grubenv() {
     LC_ALL=C awk 'NR == 1 { print; next } /^#+$/ { exit } { print }' "$in" > "$body.in"
     { head -n1 "$body.in"; tail -n +2 "$body.in" | sed 's/^/X/'; } > "$body.marked"
     # Variables are never comments; mark them so the transform does not skip a value that starts with #.
-    strip_cmdline_file "$body.marked" "$body.stripped" "$mods"
+    strip_cmdline_file "$body.marked" "$body.stripped" "$mods" || { rm -f "$body.in" "$body.marked" "$body.stripped"; return 1; }
     { head -n1 "$body.stripped"; tail -n +2 "$body.stripped" | sed 's/^X//'; } > "$body"
     pad=$((1024 - $(wc -c < "$body")))
     [ "$pad" -ge 0 ] || { rm -f "$body" "$body.in" "$body.marked" "$body.stripped"; return 1; }
@@ -471,25 +511,71 @@ mount_rw() {   # $1=device $2=mount point
     MOUNTS+=("$2")
 }
 
+# Every block device name under the filesystem mounted at $1 on the repair VM: the partition and whatever it is built
+# on (LVM, RAID, disk). Found from the mount's MAJ:MIN, or from its source for a filesystem without one (btrfs).
+device_stack() {
+    local mm dev="" src
+    mm=$(findmnt -rno MAJ:MIN --mountpoint "$1" 2>/dev/null | head -n1)
+    [ -n "$mm" ] && dev=$(sed -n 's/^DEVNAME=//p' "/sys/dev/block/$mm/uevent" 2>/dev/null || true)
+    if [ -n "$dev" ]; then dev="/dev/$dev"
+    else
+        src=$(findmnt -rno SOURCE --mountpoint "$1" 2>/dev/null | head -n1); dev="${src%%\[*}"
+    fi
+    [ -b "$dev" ] || return 1
+    lsblk -nrso NAME "$dev" 2>/dev/null | grep .
+}
+
+# The single EFI-type partition of disk $1 other than partition $2, as the detector finds it without an fstab line.
+single_esp() {
+    local p found="" count=0
+    for p in $(lsblk -ln -o NAME,TYPE "/dev/$1" 2>/dev/null | awk '$2=="part"{print "/dev/"$1}'); do
+        [ "$p" = "$2" ] && continue
+        if [ "$(lsblk -ndo PARTTYPE "$p" 2>/dev/null | tr '[:upper:]' '[:lower:]')" = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]; then
+            count=$((count + 1)); found="$p"
+        fi
+    done
+    [ "$count" -eq 1 ] && echo "$found"
+}
+
 # Mounts the OS partition the detector assessed, with its /boot and /boot/efi, writable at a private directory.
 mount_guest() {   # $1=OS partition
-    local part="$1" disk own fstab spec p
+    local part="$1" disk own name fstab spec p target mp
     if ! { [[ "$part" =~ ^/dev/[A-Za-z0-9/_-]+$ ]] && [ -b "$part" ]; }; then ERROR_TEXT="The OS partition '$part' from the assessment is not a block device."; return 1; fi
     disk=$(lsblk -ndo PKNAME "$part" 2>/dev/null | head -n1)
-    own=$(lsblk -ndo PKNAME "$(findmnt -rno SOURCE / 2>/dev/null)" 2>/dev/null | head -n1)
-    if [ -z "$disk" ] || [ "$disk" = "$own" ]; then ERROR_TEXT="Refusing to modify $part: it is not on a separate attached disk."; return 1; fi
+    [ -n "$disk" ] || { ERROR_TEXT="Refusing to modify $part: it is not a partition of an attached disk."; return 1; }
+    # Nothing that the repair VM's own root, /boot or /boot/efi is built on may be written; an unknown root refuses.
+    own=$(device_stack /) || { ERROR_TEXT="Refusing to modify $part: the repair VM's own root device could not be identified."; return 1; }
+    own="$own"$'\n'"$(device_stack /boot || true)"$'\n'"$(device_stack /boot/efi || true)"
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        if printf '%s\n' "$own" | grep -qxF "$name"; then ERROR_TEXT="Refusing to modify $part: it shares $name with the repair VM's own disks."; return 1; fi
+    done < <(lsblk -nrso NAME "$part" 2>/dev/null)
     if findmnt -rn -S "$part" >/dev/null 2>&1; then ERROR_TEXT="$part is already mounted; unmount it first."; return 1; fi
     [ "$(blockdev --getro "$part" 2>/dev/null)" = "0" ] || { ERROR_TEXT="$part is read-only at the block level."; return 1; }
     ROOT=$(mktemp -d "/tmp/mana-fix-root-$(date +%Y%m%d%H%M%S).XXXXXX") || { ERROR_TEXT="Could not create a mount directory."; return 1; }
     mount_rw "$part" "$ROOT" || { ERROR_TEXT="Could not mount $part writable."; return 1; }
     fstab=$(guest_path /etc/fstab || echo "")
     for target in /boot /boot/efi; do
-        spec=""
+        spec=""; p=""
         [ -f "$fstab" ] && spec=$(awk -v t="$target" '$1 !~ /^#/ && $2 == t { print $1; exit }' "$fstab" 2>/dev/null || echo "")
-        [ -n "$spec" ] || continue
-        p=$(partition_for_spec "$spec" "$disk") || { ERROR_TEXT="fstab names $target ($spec), which is not on the attached disk."; return 1; }
-        if [ ! -d "$ROOT$target" ] || [ -L "$ROOT$target" ]; then ERROR_TEXT="The mount point $target is missing on the guest."; return 1; fi
-        mount_rw "$p" "$ROOT$target" || { ERROR_TEXT="Could not mount $target ($p) writable."; return 1; }
+        if [ -n "$spec" ]; then
+            p=$(partition_for_spec "$spec" "$disk") || { ERROR_TEXT="fstab names $target ($spec), which is not on the attached disk."; return 1; }
+        elif [ "$target" = /boot/efi ]; then
+            # Without an fstab line the detector still reads the disk's only EFI partition, so Repair edits the same one.
+            p=$(single_esp "$disk" "$part") || continue
+            [ -n "$p" ] || continue
+        else
+            continue
+        fi
+        # The whole mount point is checked: a link anywhere on it (a /boot -> /boot link, for example) would mount the
+        # guest's partition over the repair VM's own directory.
+        mp=$(guest_path "$target") || { ERROR_TEXT="The mount point $target goes through a symbolic link on the guest."; return 1; }
+        if [ ! -d "$mp" ]; then
+            [ -n "$spec" ] && { ERROR_TEXT="The mount point $target is missing on the guest."; return 1; }
+            continue
+        fi
+        mount_rw "$p" "$mp" || { ERROR_TEXT="Could not mount $target ($p) writable."; return 1; }
+        [ -n "$spec" ] || Log-Info "Mounted the EFI system partition $p at $target (no fstab line names it)."
     done
     GUEST_UUID=$(blkid -s UUID -o value "$part" 2>/dev/null || echo "")
     return 0
@@ -525,8 +611,12 @@ write_manifest() {   # $1=state
 }
 
 # Backs up guest file $1 (if it exists) and records the change before it is made. $2=sha256 of the content to write.
+# Sets JOURNAL_BACKUP to the repair-VM backup of the original (empty for a created file).
+JOURNAL_BACKUP=""
+GUEST_COPY_INCOMPLETE=0
 journal_change() {
     local guest="$1" after="$2" host index name before action="modified"
+    JOURNAL_BACKUP=""
     host=$(guest_path "$guest") || return 1
     index=$(printf '%03d' $(( $(printf '%s' "$MANIFEST_ENTRIES" | grep -c . || true) + 1 )))
     name="$index.bak"
@@ -534,14 +624,17 @@ journal_change() {
     if [ "$before" = "-" ]; then action="created"
     else
         cp -p "$host" "$BACKUP_DIR/$name" || return 1
+        JOURNAL_BACKUP="$BACKUP_DIR/$name"
         if [ -n "$GUEST_BACKUP" ]; then
             local size avail
             size=$(stat -c %s "$host" 2>/dev/null || echo 0)
             avail=$(df --output=avail -B1 "$GUEST_BACKUP" 2>/dev/null | tail -n1 | tr -d ' ')
             # Never fill the guest's root filesystem with a backup: keep at least twice the file's size free.
             if [ -z "$avail" ] || [ "$avail" -lt $((size * 3)) ]; then
+                GUEST_COPY_INCOMPLETE=1
                 Log-Warning "Not enough free space on the guest disk to copy the backup of $guest; it is kept on the repair VM only."
             elif ! cp -p "$host" "$GUEST_BACKUP/$name" 2>/dev/null; then
+                GUEST_COPY_INCOMPLETE=1
                 Log-Warning "Could not copy the backup of $guest to the guest disk; it is kept on the repair VM only."
             fi
         fi
@@ -550,15 +643,38 @@ journal_change() {
     write_manifest in-progress
 }
 
-# Replaces guest file $1 with staged file $2 after journaling it. Keeps the mode of an existing file.
+# Replaces repair-VM file $1 with the content of $2 so that a failure never leaves it partly written: the content goes
+# to a temporary file in the same directory, which takes the original's mode, owner and SELinux label and is renamed
+# over it. On an SELinux guest whose label cannot be read here, the file is rewritten in place instead (keeping its
+# inode and label) and $3, the original content, is put back if that write fails.
+replace_file() {   # $1=repair-VM path $2=new content $3=original content (optional)
+    local host="$1" staged="$2" original="${3:-}" tmp label=""
+    if [ -e "$host" ] && guest_selinux; then
+        label=$(read_label "$host")
+        if [ -z "$label" ]; then
+            if cat "$staged" > "$host" && [ "$(sha_of "$host")" = "$(sha_of "$staged")" ]; then sync; return 0; fi
+            [ -n "$original" ] && cat "$original" > "$host" 2>/dev/null; sync
+            return 1
+        fi
+    fi
+    tmp="${host%/*}/.${host##*/}.mana-fix-$$"
+    if [ -e "$host" ]; then cp -p "$host" "$tmp" 2>/dev/null || cp "$host" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    else install -m 0644 /dev/null "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    fi
+    if cat "$staged" > "$tmp" && [ "$(sha_of "$tmp")" = "$(sha_of "$staged")" ] \
+        && { [ -z "$label" ] || write_label "$tmp" "$label"; } && sync && mv -f "$tmp" "$host"; then
+        sync; return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Replaces guest file $1 with staged file $2 after journaling it. Keeps the mode, owner and label of an existing file.
 apply_file() {
     local guest="$1" staged="$2" host
     host=$(guest_path "$guest") || { ERROR_TEXT="$guest goes through a symbolic link; refusing to write it."; return 1; }
     journal_change "$guest" "$(sha_of "$staged")" || { ERROR_TEXT="Could not back up $guest."; return 1; }
-    if [ -e "$host" ]; then cat "$staged" > "$host" || { ERROR_TEXT="Could not write $guest."; return 1; }
-    else install -m 0644 "$staged" "$host" || { ERROR_TEXT="Could not create $guest."; return 1; }
-    fi
-    sync
+    replace_file "$host" "$staged" "$JOURNAL_BACKUP" || { ERROR_TEXT="Could not write $guest; it still holds its original content."; return 1; }
     CHANGES="${CHANGES}${guest};"
     Log-Output "Changed $guest (backup in $BACKUP_DIR)."
 }
@@ -579,13 +695,16 @@ prepare_backup_dirs() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-# Repair steps
+# Repair steps. Every change is worked out and checked first (stage_*), with nothing written; only when all of them
+# can be made does apply_staged write them, so a refusal leaves the guest exactly as it was.
 # ---------------------------------------------------------------------------------------------------------------
 STAGE_DIR=""
 MODPROBE_CHANGED=0
+STAGED=""          # lines "<kind>|<guest path>|<staged file>|<label reference>"; kind is modprobe or cmdline
+INITRAMFS_IMAGE=""
 
-fix_modprobe_rules() {
-    local file targets guest target host staged
+stage_modprobe_rules() {
+    local file targets target host staged existing ref f2
     for file in $(printf '%s\n' "$PLAN_MODPROBE" | cut -d'|' -f1 | sort -u); do
         targets=$(printf '%s\n' "$PLAN_MODPROBE" | awk -F'|' -v f="$file" '$1 == f { print $2 " " $3 }')
         case "$file" in
@@ -596,24 +715,20 @@ fix_modprobe_rules() {
                 host=$(guest_read_path "$file") || { ERROR_TEXT="$file could not be resolved inside the guest."; return 1; } ;;
         esac
         [ -f "$host" ] || { ERROR_TEXT="$file named by the assessment is not on the guest."; return 1; }
+        ref=""
         if [ "$target" != "$file" ]; then
-            local existing
             existing=$(guest_path "$target") || { ERROR_TEXT="$target goes through a symbolic link."; return 1; }
             [ ! -e "$existing" ] || { ERROR_TEXT="$target already exists, so $file is not the effective rule file; reassess."; return 1; }
+            # The override takes the label of a file already in /etc/modprobe.d, or else of the vendor file.
+            for f2 in "$ROOT"/etc/modprobe.d/*.conf; do
+                [ -f "$f2" ] && [ ! -L "$f2" ] && { ref="$f2"; break; }
+            done
+            ref="${ref:-$host}"
         fi
         staged="$STAGE_DIR/$(basename "$file").$RANDOM"
         comment_modprobe_rules "$host" "$staged" "$targets" || { ERROR_TEXT="Could not edit $file."; return 1; }
         if cmp -s "$host" "$staged"; then ERROR_TEXT="No '$targets' directive found in $file to comment out."; return 1; fi
-        apply_file "$target" "$staged" || return 1
-        if [ "$target" != "$file" ]; then
-            # The override takes the label of a file already in /etc/modprobe.d, or else of the vendor file.
-            local ref="" f2
-            for f2 in "$ROOT"/etc/modprobe.d/*.conf; do
-                [ -f "$f2" ] && [ ! -L "$f2" ] && [ "$f2" != "$existing" ] && { ref="$f2"; break; }
-            done
-            copy_label "${ref:-$host}" "$existing" "$target"
-        fi
-        MODPROBE_CHANGED=1
+        STAGED="${STAGED}modprobe|${target}|${staged}|${ref}"$'\n'
     done
 }
 
@@ -626,24 +741,76 @@ cmdline_candidates() {
     return 0
 }
 
-fix_kernel_cmdline() {
-    local guest host staged found=0
+strip_into() {   # $1=guest path $2=repair-VM file to read $3=output
+    if [[ "$1" == */grubenv ]]; then
+        strip_cmdline_grubenv "$2" "$3" "$PLAN_CMDLINE" || { ERROR_TEXT="$1 is not a well-formed GRUB environment block."; return 1; }
+    else
+        strip_cmdline_file "$2" "$3" "$PLAN_CMDLINE" || { ERROR_TEXT="Could not edit $1: a module_blacklist= or modprobe.blacklist= value in it has an unterminated quote; fix it by hand."; return 1; }
+    fi
+}
+
+stage_kernel_cmdline() {
+    local guest host staged found=0 candidates real rel
+    candidates=$(cmdline_candidates)
     while IFS= read -r guest; do
         [ -n "$guest" ] || continue
         [[ "$guest" =~ $ALLOWED_PATH_PATTERN ]] || continue
-        host=$(guest_path "$guest") || { Log-Info "Skipping $guest: it is a symbolic link; its target is checked directly."; continue; }
+        if ! host=$(guest_path "$guest"); then
+            # A linked source is never written through. Its target is fine when it is itself a file Repair edits;
+            # otherwise a blocking argument in it would survive, so Repair refuses.
+            real=$(guest_read_path "$guest") || { ERROR_TEXT="$guest is a symbolic link that cannot be resolved inside the guest."; return 1; }
+            [ -f "$real" ] || continue
+            staged="$STAGE_DIR/$(basename "$guest").link.$RANDOM"
+            strip_into "$guest" "$real" "$staged" || return 1
+            cmp -s "$real" "$staged" && continue
+            rel="${real#"$ROOT"}"
+            if ! printf '%s\n' "$candidates" | grep -qxF "$rel" || ! guest_path "$rel" >/dev/null; then
+                ERROR_TEXT="$guest links to $rel, which Repair does not edit, and it disables ${PLAN_CMDLINE//;/ }. Remove the argument from $rel by hand."
+                return 1
+            fi
+            Log-Info "$guest is a link to $rel, which is edited directly."
+            continue
+        fi
         [ -f "$host" ] || continue
         staged="$STAGE_DIR/$(basename "$guest").$RANDOM"
-        if [[ "$guest" == */grubenv ]]; then
-            strip_cmdline_grubenv "$host" "$staged" "$PLAN_CMDLINE" || { ERROR_TEXT="$guest is not a well-formed GRUB environment block."; return 1; }
-        else
-            strip_cmdline_file "$host" "$staged" "$PLAN_CMDLINE" || { ERROR_TEXT="Could not edit $guest."; return 1; }
-        fi
+        strip_into "$guest" "$host" "$staged" || return 1
         cmp -s "$host" "$staged" && continue
-        apply_file "$guest" "$staged" || return 1
+        STAGED="${STAGED}cmdline|${guest}|${staged}|"$'\n'
         found=1
-    done < <(cmdline_candidates)
+    done <<< "$candidates"
     [ "$found" -eq 1 ] || { ERROR_TEXT="The assessment reported a kernel argument disabling ${PLAN_CMDLINE//;/ }, but no boot configuration file contains it."; return 1; }
+}
+
+# The initramfs of the boot kernel, found before anything is written. An image reached through a symbolic link is
+# refused: it cannot be rebuilt safely, and skipping it would leave the old rule in the image the guest boots.
+stage_initramfs() {
+    local kernel g host
+    INITRAMFS_IMAGE=""
+    kernel=$(json_field newestKernel "$DET_JSON")
+    [[ "$kernel" =~ ^[A-Za-z0-9._+~-]+$ ]] || { ERROR_TEXT="Invalid kernel version '$kernel'."; return 1; }
+    for g in "/boot/initrd.img-$kernel" "/boot/initramfs-$kernel.img" "/boot/initrd-$kernel"; do
+        if ! host=$(guest_path "$g"); then
+            [ -e "$(guest_read_path "$g" || echo /nonexistent)" ] || continue
+            ERROR_TEXT="The initramfs $g is reached through a symbolic link; refusing to rebuild it. Rebuild it on the guest after removing the rule by hand."
+            return 1
+        fi
+        [ -f "$host" ] && { INITRAMFS_IMAGE="$g"; return 0; }
+    done
+    return 0
+}
+
+apply_staged() {
+    local kind guest staged ref host
+    while IFS='|' read -r kind guest staged ref; do
+        [ -n "$kind" ] || continue
+        apply_file "$guest" "$staged" || return 1
+        if [ -n "$ref" ]; then
+            host=$(guest_path "$guest")
+            copy_label "$ref" "$host" "$guest"
+        fi
+        [ "$kind" = modprobe ] && MODPROBE_CHANGED=1
+    done <<< "$STAGED"
+    return 0
 }
 
 module_exists() {   # $1=kernel $2=module name; true when the module is a loadable file (not built in)
@@ -659,13 +826,8 @@ module_exists() {   # $1=kernel $2=module name; true when the module is a loadab
 }
 
 rebuild_initramfs() {
-    local kernel image="" g host listing drivers="" m tool
+    local kernel image="$INITRAMFS_IMAGE" host listing drivers="" m tool others="" k
     kernel=$(json_field newestKernel "$DET_JSON")
-    [[ "$kernel" =~ ^[A-Za-z0-9._+~-]+$ ]] || { ERROR_TEXT="Invalid kernel version '$kernel'."; return 1; }
-    for g in "/boot/initrd.img-$kernel" "/boot/initramfs-$kernel.img" "/boot/initrd-$kernel"; do
-        host=$(guest_path "$g" || echo "")
-        [ -f "$host" ] && { image="$g"; break; }
-    done
     if [ -z "$image" ]; then
         Log-Warning "No initramfs image of kernel $kernel was found; nothing to rebuild."
         return 0
@@ -681,24 +843,24 @@ rebuild_initramfs() {
     journal_change "$image" "rebuilt" || { ERROR_TEXT="Could not back up $image."; return 1; }
     Log-Output "Rebuilding the initramfs of kernel $kernel with $tool in a chroot."
     if [ "$tool" = "update-initramfs" ]; then
-        chroot "$ROOT" update-initramfs -u -k "$kernel" > "$WORK_DIR/initramfs.log" 2>&1 || { ERROR_TEXT="update-initramfs failed: $(tail -n3 "$WORK_DIR/initramfs.log" | tr '\n' ' ')"; restore_image "$image"; return 1; }
+        chroot "$ROOT" update-initramfs -u -k "$kernel" > "$WORK_DIR/initramfs.log" 2>&1 || { ERROR_TEXT="update-initramfs failed: $(tail -n3 "$WORK_DIR/initramfs.log" | tr '\n' ' ')"; restore_image "$image" "$image_label"; return 1; }
     else
         # dracut builds a host-only image from the hardware it sees, which in a chroot is the repair VM's. The storage
         # and network drivers of both Azure disk controllers are added so the image boots on either.
         for m in hv_vmbus hv_storvsc hv_netvsc nvme nvme_core; do module_exists "$kernel" "$m" && drivers="$drivers $m"; done
-        chroot "$ROOT" dracut -f ${drivers:+--add-drivers "${drivers# }"} "$image" "$kernel" > "$WORK_DIR/initramfs.log" 2>&1 || { ERROR_TEXT="dracut failed: $(tail -n3 "$WORK_DIR/initramfs.log" | tr '\n' ' ')"; restore_image "$image"; return 1; }
+        chroot "$ROOT" dracut -f ${drivers:+--add-drivers "${drivers# }"} "$image" "$kernel" > "$WORK_DIR/initramfs.log" 2>&1 || { ERROR_TEXT="dracut failed: $(tail -n3 "$WORK_DIR/initramfs.log" | tr '\n' ' ')"; restore_image "$image" "$image_label"; return 1; }
     fi
     sync
     host=$(guest_path "$image")
-    [ -s "$host" ] || { ERROR_TEXT="The rebuilt $image is empty."; restore_image "$image"; return 1; }
+    [ -s "$host" ] || { ERROR_TEXT="The rebuilt $image is empty."; restore_image "$image" "$image_label"; return 1; }
     if chroot "$ROOT" /bin/sh -c 'command -v lsinitrd' >/dev/null 2>&1; then listing=$(chroot "$ROOT" lsinitrd "$image" 2>/dev/null || true)
     else listing=$(chroot "$ROOT" lsinitramfs "$image" 2>/dev/null || true); fi
     if ! printf '%s\n' "$listing" | grep -q "lib/modules/$kernel"; then
-        ERROR_TEXT="The rebuilt $image does not contain the modules of kernel $kernel."; restore_image "$image"; return 1
+        ERROR_TEXT="The rebuilt $image does not contain the modules of kernel $kernel."; restore_image "$image" "$image_label"; return 1
     fi
     for m in hv_storvsc nvme; do
         if module_exists "$kernel" "$m" && ! printf '%s\n' "$listing" | grep -q "/$m\.ko"; then
-            ERROR_TEXT="The rebuilt $image is missing the $m storage driver."; restore_image "$image"; return 1
+            ERROR_TEXT="The rebuilt $image is missing the $m storage driver."; restore_image "$image" "$image_label"; return 1
         fi
     done
     # The rebuilt image is a new file: it takes the original image's label.
@@ -711,16 +873,31 @@ rebuild_initramfs() {
     write_manifest in-progress
     CHANGES="${CHANGES}${image};"
     Log-Output "Rebuilt $image; it contains mana: $(printf '%s\n' "$listing" | grep -q '/mana\.ko' && echo yes || echo no) (informational)."
+    # Only the boot kernel's image is rebuilt; an older kernel's image still carries the rule it was built with.
+    while read -r k _; do [ -n "$k" ] && [ "$k" != "$kernel" ] && others="$others $k"; done <<< "$(kernel_list "$DET_JSON")"
+    if [ -n "$others" ]; then
+        local regen="update-initramfs -u -k all"
+        [ "$tool" = dracut ] && regen="dracut --regenerate-all -f"
+        Log-Warning "Only the initramfs of kernel $kernel was rebuilt. The images of the other installed kernels ($others ) still carry the old modprobe rule; if the VM boots one of them, rebuild them on the guest with '$regen'."
+    fi
 }
 
-restore_image() {   # $1=guest image path; puts back the image journaled for it
+restore_image() {   # $1=guest image path $2=SELinux label of the original image; puts back the image journaled for it
     local name host
     name=$(printf '%s' "$MANIFEST_ENTRIES" | awk -F'\t' -v g="$1" '$2 == g { print $3 }' | tail -n1)
-    host=$(guest_path "$1") || return 1
-    [ -n "$name" ] && [ -f "$BACKUP_DIR/$name" ] && cp -p "$BACKUP_DIR/$name" "$host" && sync && Log-Warning "Restored the original $1."
-    MANIFEST_ENTRIES=$(printf '%s' "$MANIFEST_ENTRIES" | awk -F'\t' -v g="$1" '$2 != g')
-    [ -n "$MANIFEST_ENTRIES" ] && MANIFEST_ENTRIES="${MANIFEST_ENTRIES}"$'\n'
-    write_manifest in-progress
+    if host=$(guest_path "$1") && [ -n "$name" ] && [ -f "$BACKUP_DIR/$name" ] \
+        && replace_file "$host" "$BACKUP_DIR/$name" "$BACKUP_DIR/$name" && [ "$(sha_of "$host")" = "$(sha_of "$BACKUP_DIR/$name")" ]; then
+        # The image the tool wrote is a new file; the original's label goes back with the original content.
+        if [ -n "${2:-}" ] && guest_selinux; then write_label "$host" "$2" || Log-Warning "Could not set the SELinux label of $1; run 'restorecon -v $1' on the guest after it boots."; fi
+        Log-Warning "Restored the original $1."
+        MANIFEST_ENTRIES=$(printf '%s' "$MANIFEST_ENTRIES" | awk -F'\t' -v g="$1" '$2 != g')
+        [ -n "$MANIFEST_ENTRIES" ] && MANIFEST_ENTRIES="${MANIFEST_ENTRIES}"$'\n'
+        write_manifest in-progress
+        return 0
+    fi
+    # The entry stays in the manifest (marked "rebuilt"), so Rollback still puts the original back.
+    ERROR_TEXT="$ERROR_TEXT The original $1 could not be put back now; it is restored by Rollback."
+    return 1
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -747,7 +924,9 @@ check_manifest() {
         current=$(sha_of "$host")
         if [ "$action" = "modified" ]; then
             [[ "$before" =~ ^[0-9a-f]{64}$ ]] || { ERROR_TEXT="The manifest entry for $guest has no original hash."; return 1; }
-            [ "$(sha_of "$dir/$name")" = "$before" ] || { ERROR_TEXT="The backup $name of $guest does not match its recorded hash."; return 1; }
+            # Repair copies a backup to the guest disk only when the guest has room for it; Rollback is all or nothing.
+            [ -f "$dir/$name" ] || { ERROR_TEXT="The backup $name of $guest is not in $dir (Repair keeps a guest-disk copy of a backup only when the guest has room for it). Nothing was restored: run Rollback on the repair VM that made the backup, or restore $guest by hand."; return 1; }
+            [ "$(sha_of "$dir/$name")" = "$before" ] || { ERROR_TEXT="The backup $name of $guest was altered: it does not match its recorded hash."; return 1; }
             if [ "$current" = "$before" ]; then echo "done $action $guest $name"
             elif [ "$current" = "$after" ] || [ "$after" = "rebuilt" ]; then echo "restore $action $guest $name"
             else ERROR_TEXT="$guest changed after Repair; restore it by hand from $dir/$name."; return 1; fi
@@ -779,7 +958,7 @@ do_rollback() {
         if [ "$verb" = "done" ]; then Log-Output "$guest already holds its original content."; continue; fi
         host=$(guest_path "$guest") || { ERROR_TEXT="$guest goes through a symbolic link."; return 1; }
         if [ "$action" = "created" ]; then rm -f "$host" || { ERROR_TEXT="Could not remove $guest."; return 1; }; Log-Output "Removed $guest."
-        else cat "$dir/$name" > "$host" || { ERROR_TEXT="Could not restore $guest."; return 1; }; Log-Output "Restored $guest."
+        else replace_file "$host" "$dir/$name" || { ERROR_TEXT="Could not restore $guest."; return 1; }; Log-Output "Restored $guest."
         fi
         CHANGES="${CHANGES}${guest};"
     done <<< "$plan"
@@ -855,30 +1034,44 @@ main() {
         emit_result; exit "$STATUS_SUCCESS"
     fi
 
-    if ! mount_guest "$(json_field osPartition "$BEFORE_JSON")" || ! prepare_backup_dirs; then
+    if ! mount_guest "$(json_field osPartition "$BEFORE_JSON")"; then
+        Log-Error "$ERROR_TEXT No changes were made."; cleanup_mounts || true; emit_result; exit "$STATUS_ERROR"
+    fi
+    # Every change is checked and staged before the first write.
+    local staged_ok=1
+    [ -n "$PLAN_MODPROBE" ] && { stage_modprobe_rules && stage_initramfs || staged_ok=0; }
+    [ "$staged_ok" -eq 1 ] && [ -n "$PLAN_CMDLINE" ] && { stage_kernel_cmdline || staged_ok=0; }
+    if [ "$staged_ok" -ne 1 ] || ! prepare_backup_dirs; then
+        OUTCOME="Refused"
         Log-Error "$ERROR_TEXT No changes were made."; cleanup_mounts || true; emit_result; exit "$STATUS_ERROR"
     fi
     Log-Output "Backups and rollback manifest: $BACKUP_DIR (copy on the guest disk at the same path)."
     local ok=1
-    [ -n "$PLAN_MODPROBE" ] && { fix_modprobe_rules || ok=0; }
-    [ "$ok" -eq 1 ] && [ -n "$PLAN_CMDLINE" ] && { fix_kernel_cmdline || ok=0; }
+    apply_staged || ok=0
     [ "$ok" -eq 1 ] && [ "$MODPROBE_CHANGED" -eq 1 ] && { rebuild_initramfs || ok=0; }
     if [ "$ok" -eq 1 ]; then write_manifest applied || ok=0; fi
     cleanup_mounts || { ok=0; ERROR_TEXT="${ERROR_TEXT:+$ERROR_TEXT; }could not unmount the guest disk"; }
+    local rollback_hint="Roll back with: --parameters Rollback backup=$BACKUP_DIR"
+    [ "$GUEST_COPY_INCOMPLETE" -eq 1 ] && rollback_hint="$rollback_hint (on this repair VM: the copy on the guest disk is incomplete)"
     if [ "$ok" -ne 1 ]; then
-        ERROR_TEXT="$ERROR_TEXT Every change made is in the manifest; roll back with: --parameters Rollback backup=$BACKUP_DIR"
+        ERROR_TEXT="$ERROR_TEXT Every change made is in the manifest. $rollback_hint"
         Log-Error "$ERROR_TEXT"; emit_result; exit "$STATUS_ERROR"
     fi
 
     run_detector after
     AFTER_JSON="$DET_JSON"
-    if [ "$(json_field verdict "$AFTER_JSON")" = "READY" ]; then
+    # READY alone does not cover a pending grub default; one that still disables a repaired driver is a failure.
+    local pending="" risks_after
+    risks_after=$(json_field riskIndicators "$AFTER_JSON")
+    [[ ";$PLAN_CMDLINE" == *";mana;"* ]] && [[ "$risks_after" == *pending-boot-config-disables-mana\;* ]] && pending="${pending}mana "
+    [[ ";$PLAN_CMDLINE" == *";hv_netvsc;"* ]] && [[ "$risks_after" == *pending-boot-config-disables-hv-netvsc\;* ]] && pending="${pending}hv_netvsc "
+    if [ "$(json_field verdict "$AFTER_JSON")" = "READY" ] && [ -z "$pending" ]; then
         OUTCOME="Repaired"
-        Log-Output "VERIFIED: after repair the verdict is READY. Roll back with: --parameters Rollback backup=$BACKUP_DIR"
+        Log-Output "VERIFIED: after repair the verdict is READY. $rollback_hint"
         emit_result; exit "$STATUS_SUCCESS"
     fi
     OUTCOME="Failed"
-    ERROR_TEXT="After repair the verdict is $(json_field verdict "$AFTER_JSON") ($(json_field problems "$AFTER_JSON")$(json_field unknowns "$AFTER_JSON")). Roll back with: --parameters Rollback backup=$BACKUP_DIR"
+    ERROR_TEXT="After repair the verdict is $(json_field verdict "$AFTER_JSON") ($(json_field problems "$AFTER_JSON")$(json_field unknowns "$AFTER_JSON")${pending:+ a pending grub default still disables $pending}). $rollback_hint"
     Log-Error "$ERROR_TEXT"; emit_result; exit "$STATUS_ERROR"
 }
 
