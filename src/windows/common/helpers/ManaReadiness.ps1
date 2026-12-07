@@ -1,0 +1,514 @@
+<#
+.SYNOPSIS
+    Read-only assessment of whether an offline Windows installation is ready for MANA (Microsoft Azure
+    Network Adapter) hosts. Shared by win-detect-mana-readiness and win-fix-mana-driver.
+
+.DESCRIPTION
+    Reads the attached disk only: hives through the in-memory offreg reader in OfflineRepairCommon.ps1 (no hive is
+    loaded into the registry and nothing is mounted under HKLM) and INF files in the offline driver store. MANA service names come
+    from the AddService directives of the MANA driver packages, never from a hard-coded list.
+
+    Get-ManaOfflineAssessment returns one finding per installation with verdict READY / NOT_READY / UNKNOWN.
+    A fact that could not be established is unknown, never missing. Functions here never log: read problems
+    are returned in the finding's readWarnings for the calling script to log.
+
+.NOTES
+    Name:     ManaReadiness.ps1
+    Requires: OfflineRepairCommon.ps1 (for Open-OfflineRegistryReader).
+
+.VERSION
+    v1.0: Initial version.
+#>
+function Get-InfLineWithoutComment {
+    # A semicolon starts a comment unless it is inside a quoted string.
+    Param([string]$Line)
+
+    $inQuotes = $false
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        if ($Line[$i] -eq '"') { $inQuotes = -not $inQuotes }
+        elseif ($Line[$i] -eq ';' -and -not $inQuotes) { return $Line.Substring(0, $i) }
+    }
+    return $Line
+}
+
+function Get-InfDriverFact {
+    # Returns the services a driver package installs, the binaries it copies, and its DriverVer.
+    # %token% references are expanded from the [Strings] section; unresolved tokens are kept verbatim.
+    Param([AllowEmptyCollection()][string[]]$Lines)
+
+    $strings = @{}
+    $entries = @()
+    $section = ''
+    ForEach ($raw in $Lines) {
+        $line = (Get-InfLineWithoutComment -Line $raw).Trim()
+        if (-not $line) { continue }
+        if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim().ToLowerInvariant(); continue }
+        if ($line -notmatch '^([^=]+?)\s*=\s*(.*)$') { continue }
+        $key = $Matches[1].Trim()
+        $value = $Matches[2].Trim()
+        if ($section -eq 'strings') { $strings[$key.Trim('"').ToLowerInvariant()] = $value.Trim('"') }
+        $entries += [pscustomobject]@{ Section = $section; Key = $key; Value = $value }
+    }
+
+    $expand = {
+        Param([string]$Text)
+        [regex]::Replace($Text, '%([^%]+)%', {
+                Param($m)
+                $name = $m.Groups[1].Value.ToLowerInvariant()
+                if ($strings.ContainsKey($name)) { return $strings[$name] }
+                return $m.Value
+            })
+    }
+
+    $services = @()
+    $binaries = @()
+    $hardwareIds = @()
+    $driverVer = $null
+    $class = $null
+    ForEach ($entry in $entries) {
+        if ($entry.Key -ieq 'AddService') {
+            # AddService = name,flags,install-section. An empty name is the null service and installs nothing.
+            $name = (& $expand ($entry.Value -split ',')[0]).Trim().Trim('"')
+            if ($name -and $services -notcontains $name) { $services += $name }
+        }
+        elseif ($entry.Key -ieq 'ServiceBinary') {
+            $leaf = [regex]::Match((& $expand $entry.Value).Trim('"'), '[^\\]+$').Value
+            if ($leaf -and $binaries -notcontains $leaf) { $binaries += $leaf }
+        }
+        elseif ($entry.Section -eq 'version' -and $entry.Key -ieq 'DriverVer') {
+            $driverVer = (& $expand $entry.Value).Trim()
+        }
+        elseif ($entry.Section -eq 'version' -and $entry.Key -ieq 'Class') {
+            $class = (& $expand $entry.Value).Trim().Trim('"')
+        }
+        elseif ($entry.Section -ne 'strings') {
+            # Model lines: <description> = <install-section>, <hardware-id>[, <compatible-id>...]
+            ForEach ($part in @($entry.Value -split ',' | Select-Object -Skip 1)) {
+                $id = (& $expand $part).Trim().Trim('"').ToUpperInvariant()
+                if ($id -match '^[A-Z0-9_]+\\VEN_[^\s,]+$' -and $hardwareIds -notcontains $id) { $hardwareIds += $id }
+            }
+        }
+    }
+
+    return [pscustomobject]@{ services = $services; serviceBinaries = $binaries; hardwareIds = $hardwareIds; driverVer = $driverVer; class = $class }
+}
+
+function Get-OfflineDriverPackage {
+    # Driver packages staged in the offline driver store whose INF name starts with $InfPrefix.
+    # repositoryFound distinguishes "no package" from "could not look". payload says whether the package directory
+    # holds every ServiceBinary its INF declares: Plug and Play copies drivers from there when it installs a device,
+    # so an incomplete package cannot restore a driver. "unknown" means the INF declares no ServiceBinary to check.
+    Param([string]$WindowsRoot, [string]$InfPrefix)
+
+    $repository = "$WindowsRoot\System32\DriverStore\FileRepository"
+    $result = [pscustomobject]@{ repositoryFound = $false; packages = @() }
+    if (-not (Test-Path -LiteralPath $repository -PathType Container)) { return $result }
+    $result.repositoryFound = $true
+
+    ForEach ($dir in @(Get-ChildItem -LiteralPath $repository -Directory -Filter "$InfPrefix*.inf_*" -ErrorAction Stop)) {
+        $infName = $dir.Name -replace '\.inf_.*$', '.inf'
+        $infPath = Join-Path $dir.FullName $infName
+        if (-not (Test-Path -LiteralPath $infPath -PathType Leaf)) { continue }
+        $facts = Get-InfDriverFact -Lines @(Get-Content -LiteralPath $infPath -ErrorAction Stop)
+        $payload = 'unknown'
+        $missing = @()
+        if (@($facts.serviceBinaries).Count) {
+            $files = @(Get-ChildItem -LiteralPath $dir.FullName -File -Recurse -ErrorAction Stop | ForEach-Object { $_.Name })
+            $missing = @($facts.serviceBinaries | Where-Object { $files -notcontains $_ })
+            $payload = $(if ($missing.Count) { 'incomplete' } else { 'complete' })
+        }
+        $result.packages += [pscustomobject]@{
+            package         = $dir.Name
+            inf             = $infName
+            driverVer       = $facts.driverVer
+            services        = $facts.services
+            serviceBinaries = $facts.serviceBinaries
+            hardwareIds     = $facts.hardwareIds
+            class           = $facts.class
+            payload         = $payload
+            missingBinaries = $missing
+        }
+    }
+    return $result
+}
+
+function Get-ManaUsablePackage {
+    # The packages whose payload is not known to be incomplete or unverifiable: the only ones that can provide a driver.
+    Param([AllowEmptyCollection()][object[]]$Packages = @())
+    return @($Packages | Where-Object { $_ -and @('incomplete', 'unknown') -notcontains "$($_.payload)" })
+}
+
+function Resolve-ManaServiceBinaryPath {
+    # Maps a service ImagePath to its location on the attached disk. Returns $null for a form that
+    # cannot be mapped safely, so the caller reports unknown instead of checking the repair VM's C:.
+    Param([string]$WindowsRoot, [string]$ServiceName, [string]$ImagePath)
+
+    if ([string]::IsNullOrWhiteSpace($ImagePath)) {
+        # Kernel drivers without an ImagePath load from System32\drivers\<service>.sys.
+        return "$WindowsRoot\System32\drivers\$ServiceName.sys"
+    }
+    $path = $ImagePath.Trim().Trim('"') -replace '^\\\?\?\\', ''
+    if ($path -match '^(?i)(?:\\SystemRoot|%SystemRoot%|[A-Z]:\\Windows)\\(.+)$') { return "$WindowsRoot\$($Matches[1])" }
+    if ($path -match '^(?i)(System32\\.+)$') { return "$WindowsRoot\$($Matches[1])" }
+    return $null
+}
+
+function Get-OfflineServiceState {
+    # Reads one service from the offline SYSTEM hive. present is $false only when the key is absent.
+    Param($Reader, [string]$ControlSet, [string]$ServiceName, [string]$WindowsRoot)
+
+    $key = "$ControlSet\Services\$ServiceName"
+    $state = [ordered]@{ name = $ServiceName; present = $null; start = $null; imagePath = $null; binaryPresent = $null; readError = $null }
+    try {
+        $state.start = $Reader.ReadDword($key, 'Start')
+        $state.imagePath = $Reader.ReadString($key, 'ImagePath')
+        $type = $Reader.ReadDword($key, 'Type')
+        $state.present = ($null -ne $state.start) -or ($null -ne $type) -or ($null -ne $state.imagePath)
+    }
+    catch {
+        $state.readError = $_.Exception.Message
+        return $state
+    }
+    # An existing service without a valid start type (0-4) is broken in a way this check cannot judge, so the
+    # state is unknown rather than healthy.
+    if ($state.present -and ($null -eq $state.start -or $state.start -gt 4)) {
+        $state.readError = "the Start value is missing or invalid ($($state.start))"
+        return $state
+    }
+    try {
+        if ($state.present) {
+            $binary = Resolve-ManaServiceBinaryPath -WindowsRoot $WindowsRoot -ServiceName $ServiceName -ImagePath $state.imagePath
+            # -ErrorAction Stop: an access error must reach the catch and leave the binary unknown, not missing.
+            if ($binary) { $state.binaryPresent = [bool](Test-Path -LiteralPath $binary -PathType Leaf -ErrorAction Stop) }
+        }
+    }
+    catch {
+        $state.readError = $_.Exception.Message
+    }
+    return $state
+}
+
+function Test-ManaDeviceDriverStaged {
+    # True when one of $Packages lists a hardware ID that matches the device at $DevicePath (BUS\ID\instance).
+    # $DeviceIds are the device's own HardwareID and CompatibleIDs values. Plug and Play installs a driver whose INF
+    # ID equals one of them, so when they are known an INF ID must equal one exactly: PCI\VEN_1414&DEV_00BA&REV_00
+    # matches a device whose instance ID also carries SUBSYS, which no prefix of that instance ID would. Without them
+    # (an instance key that has neither value), an INF ID matches the instance's device ID exactly or as a prefix
+    # ending at an '&' boundary, the way PCI IDs nest.
+    Param(
+        [Parameter(Mandatory = $true)][string]$DevicePath,
+        [AllowEmptyCollection()][AllowNull()][string[]]$DeviceIds = @(),
+        [AllowEmptyCollection()][object[]]$Packages = @()
+    )
+
+    $parts = $DevicePath.ToUpperInvariant() -split '\\'
+    if ($parts.Count -lt 3) { return $false }
+    $deviceId = "$($parts[0])\$($parts[1])"
+    $ids = @(@($DeviceIds) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().ToUpperInvariant() })
+    ForEach ($pkg in @($Packages | Where-Object { $_ })) {
+        ForEach ($hwid in @($pkg.hardwareIds | Where-Object { $_ } | ForEach-Object { "$_".ToUpperInvariant() })) {
+            if ($ids.Count) {
+                if ($deviceId -ceq $hwid -or $ids -ccontains $hwid) { return $true }
+            }
+            elseif ($deviceId -ceq $hwid -or $deviceId.StartsWith("$hwid&", [System.StringComparison]::Ordinal)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-ManaFunctionId {
+    # Hardware IDs of the MANA functions. The VF bus driver (mana_bus_vf.inf) binds the PCI virtual function and
+    # creates MANA_BUS children; the Net-class Ethernet driver (manavf.inf) binds the Ethernet child. Other children
+    # are optional only when positively identified here as non-Ethernet, such as RDMA (mana_ib_vf.inf).
+    return [pscustomobject]@{
+        vfBus       = 'PCI\VEN_1414&DEV_00BA'
+        ethernet    = 'MANA_BUS\VEN_1414&ROLE_004C'
+        nonEthernet = @{ 'MANA_BUS\VEN_1414&ROLE_0003' = 'RDMA' }
+    }
+}
+
+function Test-ManaIdMatch {
+    # True when hardware ID $A and $B name the same device, one possibly more specific at an '&' boundary.
+    Param([string]$A, [string]$B)
+    $A = $A.ToUpperInvariant(); $B = $B.ToUpperInvariant()
+    return ($A -eq $B) -or $A.StartsWith("$B&") -or $B.StartsWith("$A&")
+}
+
+function Test-ManaPackageCoverage {
+    # True when one of $Packages (of setup class $Class, if given) lists hardware ID $Id.
+    Param([AllowEmptyCollection()][object[]]$Packages = @(), [Parameter(Mandatory = $true)][string]$Id, [string]$Class)
+    ForEach ($pkg in @($Packages | Where-Object { $_ })) {
+        if ($Class -and "$($pkg.class)" -ne $Class) { continue }
+        ForEach ($hwid in @($pkg.hardwareIds)) {
+            if ($hwid -and (Test-ManaIdMatch -A $Id -B $hwid)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-ManaDriveAssessment {
+    # Turns the facts for one installation into problems, unknowns and a verdict.
+    Param($Finding)
+
+    # SERVICE_DISABLED. Any other start type lets Plug and Play load the driver when its device appears.
+    $serviceDisabled = 4
+    $problems = @()
+    $unknowns = @()
+
+    $netvsc = $Finding.netvsc
+    if (-not $netvsc -or $netvsc.readError -or $null -eq $netvsc.present) { $unknowns += 'netvsc-state-unknown' }
+    elseif (-not $netvsc.present) { $problems += 'synthetic-nic-driver-missing' }
+    else {
+        if ($netvsc.start -eq $serviceDisabled) { $problems += 'synthetic-nic-driver-disabled' }
+        if ($netvsc.binaryPresent -eq $false) { $problems += 'synthetic-nic-driver-binary-missing' }
+        elseif ($null -eq $netvsc.binaryPresent) { $unknowns += 'netvsc-binary-unknown' }
+    }
+
+    # Networking needs both the VF bus driver and a Net-class Ethernet driver. A store holding only some MANA
+    # packages (only the RDMA package, for example) is not ready even before any MANA device has been seen. Only a
+    # package whose payload is complete counts: one missing a declared binary cannot install the driver, and one whose
+    # payload cannot be checked leaves the function unknown.
+    $ids = Get-ManaFunctionId
+    $usable = @(Get-ManaUsablePackage -Packages $Finding.manaPackages)
+    $unverified = @($Finding.manaPackages | Where-Object { $_ -and "$($_.payload)" -eq 'unknown' })
+    $incomplete = @($Finding.manaPackages | Where-Object { $_ -and "$($_.payload)" -eq 'incomplete' } | ForEach-Object { "$($_.package)" })
+    if (-not $Finding.driverStoreFound) { $unknowns += 'driver-store-unreadable' }
+    elseif (@($Finding.manaPackages).Count -eq 0) { $problems += 'mana-driver-missing' }
+    else {
+        ForEach ($function in @(@('mana-bus-driver-missing', $ids.vfBus, '', 'bus'), @('mana-ethernet-driver-missing', $ids.ethernet, 'Net', 'ethernet'))) {
+            if (Test-ManaPackageCoverage -Packages $usable -Id $function[1] -Class $function[2]) { continue }
+            if (Test-ManaPackageCoverage -Packages $unverified -Id $function[1] -Class $function[2]) { $unknowns += "mana-driver-payload-unknown:$($function[3])" }
+            else { $problems += $function[0] }
+        }
+    }
+    if ($Finding.Contains('systemHiveRead') -and -not $Finding.systemHiveRead) { $unknowns += 'system-hive-unreadable' }
+
+    # CONFIGFLAG_REINSTALL: Plug and Play installs the device again at the next boot, copying the driver
+    # binaries from the staged package and rewriting the service. CONFIGFLAG_DISABLED: the device is disabled and Plug
+    # and Play does not start it.
+    $reinstallFlag = 0x20
+    $disabledFlag = 0x1
+    $devices = @($Finding.manaDevices | Where-Object { $_ })
+    $stagedServices = @($usable | ForEach-Object { $_.services })
+    $optional = @()
+    if ($Finding.Contains('manaDevicesRead') -and $Finding.manaDevicesRead -eq $false) { $unknowns += 'mana-devices-unknown' }
+    ForEach ($device in $devices) {
+        $parts = "$($device.path)" -split '\\'
+        $deviceId = "$($parts[0])\$($parts[1])"
+        $required = (Test-ManaIdMatch -A $deviceId -B $ids.ethernet) -or (Test-ManaIdMatch -A $deviceId -B $ids.vfBus)
+        # A disabled VF or Ethernet function gives no MANA networking whatever its driver state.
+        if ($required -and ([int]$device.configFlags -band $disabledFlag)) { $problems += "mana-device-disabled:$($device.path)" }
+        if ($device.service) {
+            if ("$($device.service)" -notmatch '^[A-Za-z0-9_.-]{1,64}$') { $unknowns += "mana-device-service-invalid:$($device.path)" }
+            continue
+        }
+        if (Test-ManaDeviceDriverStaged -DevicePath $device.path -DeviceIds @($device.hardwareIds) -Packages $usable) {
+            # A device Windows has already seen keeps its instance key. Without a driver and without the reinstall
+            # flag, Plug and Play treats it as configured and never installs the driver staged for it.
+            if (-not ([int]$device.configFlags -band $reinstallFlag)) { $problems += "mana-device-not-bound:$($device.path)" }
+        }
+        else {
+            # A MANA_BUS child left without a driver is optional only when it is a known non-Ethernet function
+            # (RDMA, for example). The Ethernet child and the VF itself are required, and a role this check does not
+            # know cannot be assumed harmless.
+            $nonEthernet = @($ids.nonEthernet.Keys | Where-Object { Test-ManaIdMatch -A $deviceId -B $_ }).Count -gt 0
+            if ($nonEthernet) { $optional += $device.path }
+            elseif ($required) { $problems += "mana-device-no-driver:$($device.path)" }
+            else { $unknowns += "mana-device-role-unknown:$($device.path)" }
+        }
+    }
+    ForEach ($svc in @($Finding.manaServices)) {
+        if ($svc.readError) { $unknowns += "mana-service-unknown:$($svc.name)"; continue }
+        if (-not $svc.present) {
+            # Harmless only while no device has been installed for it: Plug and Play creates the service when the
+            # MANA VF first appears. A device still bound to a deleted service has no driver until it is reinstalled.
+            $bound = @($devices | Where-Object { $_.service -eq $svc.name })
+            $pending = ($stagedServices -contains $svc.name) -and
+                (@($bound | Where-Object { -not ([int]$_.configFlags -band $reinstallFlag) }).Count -eq 0)
+            if ($bound.Count -and -not $pending) { $problems += "mana-driver-service-missing:$($svc.name)" }
+            continue
+        }
+        if ($svc.start -eq $serviceDisabled) { $problems += "mana-driver-disabled:$($svc.name)" }
+        if ($null -eq $svc.binaryPresent) { $unknowns += "mana-driver-binary-unknown:$($svc.name)" }
+        elseif ($svc.binaryPresent -eq $false) {
+            # Installing a staged package copies the binary back, so a missing binary is only a problem while no
+            # staged package with a complete payload provides the service or a device bound to it will not be
+            # reinstalled.
+            $bound = @($devices | Where-Object { $_.service -eq $svc.name })
+            $pending = ($stagedServices -contains $svc.name) -and
+                (@($bound | Where-Object { -not ([int]$_.configFlags -band $reinstallFlag) }).Count -eq 0)
+            if (-not $pending) { $problems += "mana-driver-binary-missing:$($svc.name)" }
+        }
+    }
+
+    $verdict = if ($problems.Count) { 'NOT_READY' } elseif ($unknowns.Count) { 'UNKNOWN' } else { 'READY' }
+    return [pscustomobject]@{ verdict = $verdict; problems = $problems; unknowns = $unknowns; optionalDevicesWithoutDriver = $optional; incompletePackages = $incomplete }
+}
+
+function Get-OverallVerdict {
+    # One broken installation makes the disk not ready; otherwise any unknown blocks a READY claim.
+    Param([AllowEmptyCollection()][string[]]$Verdicts)
+
+    if (-not $Verdicts -or $Verdicts.Count -eq 0) { return 'UNKNOWN' }
+    if ($Verdicts -contains 'NOT_READY') { return 'NOT_READY' }
+    if ($Verdicts -contains 'UNKNOWN') { return 'UNKNOWN' }
+    return 'READY'
+}
+
+
+function Get-OfflineManaDevice {
+    # MANA device instances Windows has already enumerated: the VF (PCI\VEN_1414&DEV_00BA) and the devices its bus
+    # driver creates (MANA_BUS\...). Each carries the bound service, if any, its ConfigFlags, and the IDs Plug and
+    # Play matches drivers against (HardwareID then CompatibleIDs, upper-cased).
+    Param([Parameter(Mandatory = $true)]$Reader, [Parameter(Mandatory = $true)][string]$ControlSet)
+
+    $devices = @()
+    ForEach ($bus in 'PCI', 'MANA_BUS') {
+        $busKey = "$ControlSet\Enum\$bus"
+        $ids = $Reader.GetSubKeyNames($busKey)
+        ForEach ($id in @($ids)) {
+            if (-not $id) { continue }
+            if ($bus -eq 'PCI' -and $id -notmatch '^(?i)VEN_1414&DEV_00BA') { continue }
+            ForEach ($instance in @($Reader.GetSubKeyNames("$busKey\$id"))) {
+                if (-not $instance) { continue }
+                $key = "$busKey\$id\$instance"
+                $flags = $Reader.ReadDword($key, 'ConfigFlags')
+                $matchIds = @(@($Reader.ReadMultiString($key, 'HardwareID')) + @($Reader.ReadMultiString($key, 'CompatibleIDs')) |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().ToUpperInvariant() } | Select-Object -Unique)
+                $devices += [pscustomobject]@{
+                    path        = "$bus\$id\$instance"
+                    service     = $Reader.ReadString($key, 'Service')
+                    configFlags = $(if ($null -eq $flags) { 0 } else { [int]$flags })
+                    hardwareIds = $matchIds
+                }
+            }
+        }
+    }
+    return $devices
+}
+
+function Resolve-ManaBootControlSet {
+    # The control set the next normal boot uses, and the one Select\Current names. Windows boots Select\Default unless
+    # Last Known Good is chosen, so Default is the configuration MANA readiness depends on; a Default that is absent or
+    # 0 means Current. A selection that is not a control set number (1-999) present in the hive throws, so the SYSTEM
+    # facts are unknown rather than read from a control set Windows will not boot.
+    Param([Parameter(Mandatory = $true)]$Reader)
+
+    $resolve = {
+        Param([string]$Name, $Number)
+        if ([int64]$Number -lt 1 -or [int64]$Number -gt 999) { throw "Select\$Name is $Number, not a control set number (1-999)." }
+        $set = 'ControlSet{0:D3}' -f [int64]$Number
+        if ($null -eq $Reader.GetSubKeyNames($set)) { throw "Select\$Name names $set, which is not in the SYSTEM hive." }
+        return $set
+    }
+    $current = $Reader.ReadDword('Select', 'Current')
+    if ($null -eq $current) { throw 'Select\Current is missing from the SYSTEM hive.' }
+    $currentSet = & $resolve 'Current' $current
+    $default = $Reader.ReadDword('Select', 'Default')
+    $nextBoot = $(if ($null -eq $default -or $default -eq 0) { $currentSet } else { & $resolve 'Default' $default })
+    return [pscustomobject]@{ current = $currentSet; nextBoot = $nextBoot }
+}
+
+function Get-ManaOfflineAssessment {
+    # Gathers every MANA readiness fact for the Windows installation at $WindowsRoot (e.g. F:\Windows).
+    Param([Parameter(Mandatory = $true)][string]$WindowsRoot)
+
+    $finding = [ordered]@{
+        windowsRoot      = $WindowsRoot
+        productName      = $null
+        currentBuild     = $null
+        displayVersion   = $null
+        architecture     = $null
+        controlSet       = $null
+        currentControlSet = $null
+        systemHiveRead   = $false
+        netvsc           = $null
+        driverStoreFound = $false
+        manaPackages     = @()
+        manaServices     = @()
+        manaDevices      = @()
+        manaDevicesRead  = $false
+        mellanoxPackages = @()
+        verdict          = 'UNKNOWN'
+        problems         = @()
+        unknowns         = @()
+        optionalDevicesWithoutDriver = @()
+        incompletePackages = @()
+        readWarnings     = @()
+    }
+
+    try {
+        $software = Open-OfflineRegistryReader -Path "$WindowsRoot\System32\config\SOFTWARE"
+        try {
+            $versionKey = 'Microsoft\Windows NT\CurrentVersion'
+            $finding.productName = $software.ReadString($versionKey, 'ProductName')
+            $finding.currentBuild = $software.ReadString($versionKey, 'CurrentBuild')
+            $finding.displayVersion = $software.ReadString($versionKey, 'DisplayVersion')
+        }
+        finally { $software.Dispose() }
+    }
+    catch {
+        $finding.readWarnings += "could not read the OS version from the SOFTWARE hive: $($_.Exception.Message)"
+    }
+
+    try {
+        $mana = Get-OfflineDriverPackage -WindowsRoot $WindowsRoot -InfPrefix 'mana'
+        $finding.driverStoreFound = $mana.repositoryFound
+        $finding.manaPackages = @($mana.packages)
+    }
+    catch {
+        # A package that cannot be read leaves the MANA services unknown, so the store is reported as unreadable.
+        $finding.readWarnings += "could not read the MANA driver packages: $($_.Exception.Message)"
+    }
+    try {
+        # Mellanox packages are informational; their long hardware-ID lists would only bloat the evidence line.
+        $finding.mellanoxPackages = @((Get-OfflineDriverPackage -WindowsRoot $WindowsRoot -InfPrefix 'mlx').packages |
+                Select-Object package, inf, driverVer)
+    }
+    catch {
+        $finding.readWarnings += "could not read the Mellanox driver packages: $($_.Exception.Message)"
+    }
+
+    try {
+        $system = Open-OfflineRegistryReader -Path "$WindowsRoot\System32\config\SYSTEM"
+        try {
+            # The SYSTEM facts come from the control set the next normal boot uses (Select\Default), which Repair
+            # also changes. A Current that differs is reported, because the running configuration was a different one.
+            $selection = Resolve-ManaBootControlSet -Reader $system
+            $controlSet = $selection.nextBoot
+            $finding.controlSet = $controlSet
+            $finding.currentControlSet = $selection.current
+            if ($selection.current -ne $controlSet) {
+                $finding.readWarnings += "Select\Current names $($selection.current) but the next normal boot uses Select\Default $controlSet; $controlSet was assessed."
+            }
+            $finding.architecture = $system.ReadString("$controlSet\Control\Session Manager\Environment", 'PROCESSOR_ARCHITECTURE')
+            $finding.netvsc = Get-OfflineServiceState -Reader $system -ControlSet $controlSet -ServiceName 'netvsc' -WindowsRoot $WindowsRoot
+            $finding.manaDevices = @(Get-OfflineManaDevice -Reader $system -ControlSet $controlSet)
+            # Services named by the packages, plus any service a seen MANA device is still bound to: a device bound
+            # to a service whose key was deleted has no driver.
+            $serviceNames = @(@($finding.manaPackages | ForEach-Object { $_.services }) +
+                @($finding.manaDevices | Where-Object { "$($_.service)" -match '^[A-Za-z0-9_.-]{1,64}$' } | ForEach-Object { "$($_.service)" }) |
+                    Where-Object { $_ } | Sort-Object -Unique)
+            $finding.manaServices = @($serviceNames | ForEach-Object {
+                    Get-OfflineServiceState -Reader $system -ControlSet $controlSet -ServiceName $_ -WindowsRoot $WindowsRoot
+                })
+        }
+        finally { $system.Dispose() }
+        # Set only after the reader closed cleanly: a failed close means the facts cannot be relied on.
+        $finding.manaDevicesRead = $true
+        $finding.systemHiveRead = $true
+    }
+    catch {
+        $finding.manaDevicesRead = $false
+        $finding.systemHiveRead = $false
+        $finding.readWarnings += "could not read the SYSTEM hive: $($_.Exception.Message)"
+    }
+
+    $assessment = Get-ManaDriveAssessment -Finding $finding
+    $finding.verdict = $assessment.verdict
+    $finding.problems = @($assessment.problems)
+    $finding.unknowns = @($assessment.unknowns)
+    $finding.optionalDevicesWithoutDriver = @($assessment.optionalDevicesWithoutDriver)
+    $finding.incompletePackages = @($assessment.incompletePackages)
+    return $finding
+}
