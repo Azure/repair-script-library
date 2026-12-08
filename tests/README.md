@@ -56,6 +56,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/test-win-fix-mana-dr
 `win-fix-mana-driver` writes to the guest, so a change to its write behavior also needs live validation before
 merge: Repair on a disabled-service and a driver-missing copy, then boot the source VM on the repaired disk and
 confirm the MANA adapter binds, and Rollback on a repaired copy.
+
 Changes to `linux-fix-mana-driver.sh` or its `map.json` entry must also pass its fixture test, as root on Linux or
 WSL, with both gawk and mawk (put a directory whose `awk` links to `mawk` first on `PATH` for the second run). It
 builds loop-device disks and runs the script end to end: Report, Repair, Rollback, Rollback again, Repair again,
