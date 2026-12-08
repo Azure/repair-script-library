@@ -41,7 +41,11 @@
 #   original, so Rollback can be run again), and refuses before any change otherwise, including when a backup is
 #   missing from the copy it uses. On a guest that uses SELinux, every file Repair writes keeps or gets the label of
 #   the file it replaces (a created /etc/modprobe.d override gets the label of an existing modprobe.d file), because
-#   the repair VM cannot label it and an unlabeled file is unreadable to the confined guest services.
+#   the repair VM cannot label it and an unlabeled file is unreadable to the confined guest services. Each label is
+#   read back before the file is put in place. On an enforcing guest a label that cannot be read or set refuses Repair
+#   before any change, and one that fails while writing fails Repair; on a permissive guest it is a warning. The result
+#   reports guestBackup (complete, incomplete, stale or none): when the guest-disk copy is not complete, the rollback
+#   guidance says to roll back on the repair VM, and a guest manifest that could not be updated is removed.
 #
 #   Only the repair VM's attached data disk is changed: a partition that shares any device (disk, LVM or RAID) with
 #   the repair VM's own root, /boot or /boot/efi is refused, as is a run where the repair VM's root cannot be
@@ -404,11 +408,17 @@ sha_of() { if [ -e "$1" ]; then sha256sum "$1" | cut -d' ' -f1; else echo "-"; f
 # A file Repair creates on the repair VM (which usually has no SELinux) gets no label, and an enforcing guest then
 # denies access to it: modprobe cannot read an unlabeled /etc/modprobe.d file. Created files therefore take the label
 # of a reference file; a file rewritten in place keeps its inode and its label.
-guest_selinux() {
+# On an enforcing guest a file without its label is unreadable to confined services, so a label that cannot be set
+# and verified is a failure; on a permissive guest it is a warning (restorecon fixes it after boot).
+guest_selinux_mode() {   # prints enforcing, permissive or nothing
     local c
-    c=$(guest_path /etc/selinux/config) || return 1
-    grep -qE '^[[:space:]]*SELINUX=(enforcing|permissive)' "$c" 2>/dev/null
+    c=$(guest_path /etc/selinux/config) || return 0
+    sed -n 's/^[[:space:]]*SELINUX=\(enforcing\|permissive\).*/\1/p' "$c" 2>/dev/null | tail -n1
+    return 0
 }
+guest_selinux() { [ -n "$(guest_selinux_mode)" ]; }
+guest_enforcing() { [ "$(guest_selinux_mode)" = enforcing ]; }
+can_label() { command -v setfattr >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; }
 
 read_label() {   # $1=repair-VM path; prints the security.selinux value, or nothing
     if command -v getfattr >/dev/null 2>&1; then
@@ -434,16 +444,20 @@ write_label() {   # $1=repair-VM path $2=label
     fi
 }
 
-copy_label() {   # $1=reference repair-VM path $2=target repair-VM path $3=guest path of the target
-    local label
+# The label a file Repair creates must get, read from reference $1, decided before anything is written. Sets NEW_LABEL
+# (empty when the guest has no SELinux). Fails on an enforcing guest when the label cannot be read or set here; on a
+# permissive guest it warns and leaves NEW_LABEL empty.
+NEW_LABEL=""
+label_for_new_file() {   # $1=reference repair-VM path $2=guest path of the file to create
+    NEW_LABEL=""
     guest_selinux || return 0
-    label=$(read_label "$1")
-    if [ -z "$label" ]; then
-        Log-Warning "The guest uses SELinux but no label could be read for $3; run 'restorecon -v $3' on the guest after it boots."
-    elif write_label "$2" "$label"; then
-        Log-Output "Labeled $3 $label for SELinux."
-    else
-        Log-Warning "Could not set the SELinux label of $3 (no setfattr or python3 on the repair VM); run 'restorecon -v $3' on the guest after it boots."
+    can_label && NEW_LABEL=$(read_label "$1")
+    if [ -z "$NEW_LABEL" ]; then
+        if guest_enforcing; then
+            ERROR_TEXT="The guest enforces SELinux and $2 would be written without a label (the reference label could not be read, or the repair VM has neither setfattr nor python3), so confined services could not read it. Install the attr package on the repair VM, or fix the rule on the guest."
+            return 1
+        fi
+        Log-Warning "The guest uses SELinux (permissive) and no label could be set for $2; run 'restorecon -v $2' on the guest after it boots."
     fi
     return 0
 }
@@ -620,14 +634,36 @@ write_manifest() {   # $1=state
     } > "$m.tmp" && mv -f "$m.tmp" "$m" || return 1
     sync
     if [ -n "$GUEST_BACKUP" ]; then
-        if cp -f "$m" "$GUEST_BACKUP/manifest.tsv" 2>/dev/null; then sync; else Log-Warning "Could not update the manifest copy on the guest disk."; fi
+        if cp -f "$m" "$GUEST_BACKUP/manifest.tsv.tmp" 2>/dev/null && mv -f "$GUEST_BACKUP/manifest.tsv.tmp" "$GUEST_BACKUP/manifest.tsv" 2>/dev/null; then
+            sync
+        else
+            # A guest manifest that no longer lists every change would make Rollback from it restore too little.
+            GUEST_COPY_INCOMPLETE=1
+            rm -f "$GUEST_BACKUP/manifest.tsv.tmp" 2>/dev/null
+            if rm -f "$GUEST_BACKUP/manifest.tsv" 2>/dev/null && [ ! -e "$GUEST_BACKUP/manifest.tsv" ]; then
+                Log-Warning "Could not update the manifest copy on the guest disk; it was removed so it cannot be used. Roll back on this repair VM."
+            else
+                GUEST_MANIFEST_STALE=1
+                Log-Warning "Could not update or remove the manifest copy on the guest disk; it is out of date. Roll back on this repair VM, never from the guest copy."
+            fi
+        fi
     fi
+    return 0
+}
+
+# complete, incomplete, stale (an out-of-date guest manifest could not be removed) or none.
+guest_copy_status() {
+    if [ -z "$GUEST_BACKUP" ]; then echo none
+    elif [ "$GUEST_MANIFEST_STALE" -eq 1 ]; then echo stale
+    elif [ "$GUEST_COPY_INCOMPLETE" -eq 1 ]; then echo incomplete
+    else echo complete; fi
 }
 
 # Backs up guest file $1 (if it exists) and records the change before it is made. $2=sha256 of the content to write.
 # Sets JOURNAL_BACKUP to the repair-VM backup of the original (empty for a created file).
 JOURNAL_BACKUP=""
 GUEST_COPY_INCOMPLETE=0
+GUEST_MANIFEST_STALE=0
 journal_change() {
     local guest="$1" after="$2" host index name before action="modified"
     JOURNAL_BACKUP=""
@@ -658,10 +694,11 @@ journal_change() {
 }
 
 # Replaces repair-VM file $1 with the content of $2 so that a failure never leaves it partly written: the content goes
-# to a temporary file in the same directory, which takes the original's mode, owner and SELinux label and is renamed
-# over it. On an SELinux guest whose label cannot be read here, the file is rewritten in place instead (keeping its
-# inode and label) and $3, the original content, is put back if that write fails.
-replace_file() {   # $1=repair-VM path $2=new content $3=original content (optional)
+# to a temporary file in the same directory, which takes the original's mode, owner and SELinux label (or label $4
+# for a file that does not exist yet), is checked, and is renamed over it. A label that cannot be set and read back
+# fails the write. On an SELinux guest whose label cannot be read here, an existing file is rewritten in place instead
+# (keeping its inode and label) and $3, the original content, is put back if that write fails.
+replace_file() {   # $1=repair-VM path $2=new content $3=original content (optional) $4=label for a new file (optional)
     local host="$1" staged="$2" original="${3:-}" tmp label=""
     if [ -e "$host" ] && guest_selinux; then
         label=$(read_label "$host")
@@ -670,27 +707,36 @@ replace_file() {   # $1=repair-VM path $2=new content $3=original content (optio
             [ -n "$original" ] && cat "$original" > "$host" 2>/dev/null; sync
             return 1
         fi
+    elif [ ! -e "$host" ]; then
+        label="${4:-}"
     fi
     tmp="${host%/*}/.${host##*/}.mana-fix-$$"
     if [ -e "$host" ]; then cp -p "$host" "$tmp" 2>/dev/null || cp "$host" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
     else install -m 0644 /dev/null "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
     fi
     if cat "$staged" > "$tmp" && [ "$(sha_of "$tmp")" = "$(sha_of "$staged")" ] \
-        && { [ -z "$label" ] || write_label "$tmp" "$label"; } && sync && mv -f "$tmp" "$host"; then
+        && { [ -z "$label" ] || { write_label "$tmp" "$label" && [ "$(read_label "$tmp")" = "$label" ]; }; } \
+        && sync && mv -f "$tmp" "$host"; then
         sync; return 0
     fi
     rm -f "$tmp"
     return 1
 }
 
-# Replaces guest file $1 with staged file $2 after journaling it. Keeps the mode, owner and label of an existing file.
+# Replaces guest file $1 with staged file $2 after journaling it. Keeps the mode, owner and label of an existing file;
+# a created file gets label $3.
 apply_file() {
-    local guest="$1" staged="$2" host
+    local guest="$1" staged="$2" label="${3:-}" host
     host=$(guest_path "$guest") || { ERROR_TEXT="$guest goes through a symbolic link; refusing to write it."; return 1; }
     journal_change "$guest" "$(sha_of "$staged")" || { ERROR_TEXT="Could not back up $guest."; return 1; }
-    replace_file "$host" "$staged" "$JOURNAL_BACKUP" || { ERROR_TEXT="Could not write $guest; it still holds its original content."; return 1; }
+    if ! replace_file "$host" "$staged" "$JOURNAL_BACKUP" "$label"; then
+        ERROR_TEXT="Could not write $guest${label:+ with SELinux label $label}; it still holds its original content."
+        return 1
+    fi
     CHANGES="${CHANGES}${guest};"
     Log-Output "Changed $guest (backup in $BACKUP_DIR)."
+    [ -n "$label" ] && Log-Output "Labeled $guest $label for SELinux."
+    return 0
 }
 
 prepare_backup_dirs() {
@@ -714,11 +760,12 @@ prepare_backup_dirs() {
 # ---------------------------------------------------------------------------------------------------------------
 STAGE_DIR=""
 MODPROBE_CHANGED=0
-STAGED=""          # lines "<kind>|<guest path>|<staged file>|<label reference>"; kind is modprobe or cmdline
+STAGED=""          # lines "<kind>|<guest path>|<staged file>|<SELinux label for a created file>"
 INITRAMFS_IMAGE=""
+INITRAMFS_LABEL=""
 
 stage_modprobe_rules() {
-    local file targets target host staged existing ref f2
+    local file targets target host staged existing ref f2 label
     for file in $(printf '%s\n' "$PLAN_MODPROBE" | cut -d'|' -f1 | sort -u); do
         targets=$(printf '%s\n' "$PLAN_MODPROBE" | awk -F'|' -v f="$file" '$1 == f { print $2 " " $3 }')
         case "$file" in
@@ -742,7 +789,9 @@ stage_modprobe_rules() {
         staged="$STAGE_DIR/$(basename "$file").$RANDOM"
         comment_modprobe_rules "$host" "$staged" "$targets" || { ERROR_TEXT="Could not edit $file."; return 1; }
         if cmp -s "$host" "$staged"; then ERROR_TEXT="No '$targets' directive found in $file to comment out."; return 1; fi
-        STAGED="${STAGED}modprobe|${target}|${staged}|${ref}"$'\n'
+        label=""
+        if [ -n "$ref" ]; then label_for_new_file "$ref" "$target" || return 1; label="$NEW_LABEL"; fi
+        STAGED="${STAGED}modprobe|${target}|${staged}|${label}"$'\n'
     done
 }
 
@@ -799,7 +848,7 @@ stage_kernel_cmdline() {
 # refused: it cannot be rebuilt safely, and skipping it would leave the old rule in the image the guest boots.
 stage_initramfs() {
     local kernel g host
-    INITRAMFS_IMAGE=""
+    INITRAMFS_IMAGE=""; INITRAMFS_LABEL=""
     kernel=$(json_field newestKernel "$DET_JSON")
     [[ "$kernel" =~ ^[A-Za-z0-9._+~-]+$ ]] || { ERROR_TEXT="Invalid kernel version '$kernel'."; return 1; }
     for g in "/boot/initrd.img-$kernel" "/boot/initramfs-$kernel.img" "/boot/initrd-$kernel"; do
@@ -808,20 +857,22 @@ stage_initramfs() {
             ERROR_TEXT="The initramfs $g is reached through a symbolic link; refusing to rebuild it. Rebuild it on the guest after removing the rule by hand."
             return 1
         fi
-        [ -f "$host" ] && { INITRAMFS_IMAGE="$g"; return 0; }
+        if [ -f "$host" ]; then
+            INITRAMFS_IMAGE="$g"
+            # The rebuilt image is a new file and must get the original's label back.
+            label_for_new_file "$host" "$g" || return 1
+            INITRAMFS_LABEL="$NEW_LABEL"
+            return 0
+        fi
     done
     return 0
 }
 
 apply_staged() {
-    local kind guest staged ref host
-    while IFS='|' read -r kind guest staged ref; do
+    local kind guest staged label
+    while IFS='|' read -r kind guest staged label; do
         [ -n "$kind" ] || continue
-        apply_file "$guest" "$staged" || return 1
-        if [ -n "$ref" ]; then
-            host=$(guest_path "$guest")
-            copy_label "$ref" "$host" "$guest"
-        fi
+        apply_file "$guest" "$staged" "$label" || return 1
         [ "$kind" = modprobe ] && MODPROBE_CHANGED=1
     done <<< "$STAGED"
     return 0
@@ -852,8 +903,7 @@ rebuild_initramfs() {
     else ERROR_TEXT="The guest has neither update-initramfs nor dracut."; return 1
     fi
     # Journal the image first: the backup is the image the guest boots today.
-    local image_label=""
-    image_label=$(read_label "$(guest_path "$image")")
+    local image_label="$INITRAMFS_LABEL"
     journal_change "$image" "rebuilt" || { ERROR_TEXT="Could not back up $image."; return 1; }
     Log-Output "Rebuilding the initramfs of kernel $kernel with $tool in a chroot."
     if [ "$tool" = "update-initramfs" ]; then
@@ -877,10 +927,15 @@ rebuild_initramfs() {
             ERROR_TEXT="The rebuilt $image is missing the $m storage driver."; restore_image "$image" "$image_label"; return 1
         fi
     done
-    # The rebuilt image is a new file: it takes the original image's label.
-    if guest_selinux; then
-        if [ -n "$image_label" ] && write_label "$host" "$image_label"; then Log-Output "Labeled $image $image_label for SELinux."
-        else Log-Warning "Could not set the SELinux label of $image; run 'restorecon -v $image' on the guest after it boots."; fi
+    # The rebuilt image is a new file: it takes the original image's label, checked by reading it back.
+    if [ -n "$image_label" ]; then
+        if write_label "$host" "$image_label" && [ "$(read_label "$host")" = "$image_label" ]; then
+            Log-Output "Labeled $image $image_label for SELinux."
+        elif guest_enforcing; then
+            ERROR_TEXT="Could not set the SELinux label $image_label on the rebuilt $image."; restore_image "$image" "$image_label"; return 1
+        else
+            Log-Warning "Could not set the SELinux label of $image; run 'restorecon -v $image' on the guest after it boots."
+        fi
     fi
     # Record what was written now that it exists.
     MANIFEST_ENTRIES=$(printf '%s' "$MANIFEST_ENTRIES" | awk -F'\t' -v OFS='\t' -v g="$image" -v s="$(sha_of "$host")" '$2 == g && $5 == "rebuilt" { $5 = s } { print }')$'\n'
@@ -983,13 +1038,14 @@ do_rollback() {
 # Main
 # ---------------------------------------------------------------------------------------------------------------
 emit_result() {
-    local after_json="${AFTER_JSON:-}"
-    printf '[MANA-REPAIR-JSON]{"schemaVersion":"1.0","scenario":"mana-readiness","producedBy":"%s","mode":"%s","outcome":"%s","before":{"verdict":"%s","problems":"%s","unknowns":"%s","riskIndicators":"%s"},"plan":{"actions":"%s","blockers":"%s","notChanged":"%s"},"changes":"%s","after":{"verdict":"%s","problems":"%s"},"backupDir":"%s","guidance":"%s","error":"%s"}\n' \
+    local after_json="${AFTER_JSON:-}" guest_copy=""
+    [ -n "${BACKUP_DIR:-}" ] && [ "$MODE" = Repair ] && guest_copy=$(guest_copy_status)
+    printf '[MANA-REPAIR-JSON]{"schemaVersion":"1.0","scenario":"mana-readiness","producedBy":"%s","mode":"%s","outcome":"%s","before":{"verdict":"%s","problems":"%s","unknowns":"%s","riskIndicators":"%s"},"plan":{"actions":"%s","blockers":"%s","notChanged":"%s"},"changes":"%s","after":{"verdict":"%s","problems":"%s"},"backupDir":"%s","guestBackup":"%s","guidance":"%s","error":"%s"}\n' \
         "$SCRIPT_NAME" "$MODE" "$OUTCOME" \
         "$(json_field verdict "$BEFORE_JSON")" "$(json_field problems "$BEFORE_JSON")" "$(json_field unknowns "$BEFORE_JSON")" "$(json_field riskIndicators "$BEFORE_JSON")" \
         "$(json_escape "$PLAN_ACTIONS")" "$(json_escape "$PLAN_BLOCKERS")" "$(json_escape "$PLAN_LATENT")" "$(json_escape "$CHANGES")" \
         "$(json_field verdict "$after_json")" "$(json_field problems "$after_json")" \
-        "$(json_escape "${BACKUP_DIR:-}")" "$(json_escape "$GUIDANCE")" "$(json_escape "$ERROR_TEXT")"
+        "$(json_escape "${BACKUP_DIR:-}")" "$guest_copy" "$(json_escape "$GUIDANCE")" "$(json_escape "$ERROR_TEXT")"
 }
 
 on_exit() {
@@ -1059,14 +1115,20 @@ main() {
         OUTCOME="Refused"
         Log-Error "$ERROR_TEXT No changes were made."; cleanup_mounts || true; emit_result; exit "$STATUS_ERROR"
     fi
-    Log-Output "Backups and rollback manifest: $BACKUP_DIR (copy on the guest disk at the same path)."
+    if [ -n "$GUEST_BACKUP" ]; then Log-Output "Backups and rollback manifest: $BACKUP_DIR (copy on the guest disk at the same path)."
+    else Log-Output "Backups and rollback manifest: $BACKUP_DIR (on this repair VM only)."; fi
     local ok=1
     apply_staged || ok=0
     [ "$ok" -eq 1 ] && [ "$MODPROBE_CHANGED" -eq 1 ] && { rebuild_initramfs || ok=0; }
     if [ "$ok" -eq 1 ]; then write_manifest applied || ok=0; fi
     cleanup_mounts || { ok=0; ERROR_TEXT="${ERROR_TEXT:+$ERROR_TEXT; }could not unmount the guest disk"; }
     local rollback_hint="Roll back with: --parameters rollback=$BACKUP_DIR"
-    [ "$GUEST_COPY_INCOMPLETE" -eq 1 ] && rollback_hint="$rollback_hint (on this repair VM: the copy on the guest disk is incomplete)"
+    case "$(guest_copy_status)" in
+        incomplete) rollback_hint="$rollback_hint, run on this repair VM: the copy on the guest disk is incomplete, so Rollback after this repair VM is deleted is not possible" ;;
+        stale) rollback_hint="$rollback_hint, run on this repair VM: the manifest copy on the guest disk is out of date and must not be used" ;;
+        none) rollback_hint="$rollback_hint, run on this repair VM: there is no copy on the guest disk" ;;
+    esac
+    [ "$(guest_copy_status)" = complete ] || Log-Warning "Keep this repair VM until the repair is confirmed. $rollback_hint."
     if [ "$ok" -ne 1 ]; then
         ERROR_TEXT="$ERROR_TEXT Every change made is in the manifest. $rollback_hint"
         Log-Error "$ERROR_TEXT"; emit_result; exit "$STATUS_ERROR"

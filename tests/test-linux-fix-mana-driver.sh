@@ -212,6 +212,40 @@ EOF
     expect_eq "replace_file: failed write leaves the file whole" "$rc:$(cat "$F/r.conf")" "1:new"
     expect_eq "replace_file: no temporary file left" "$(find "$F" -maxdepth 1 -name '*mana-fix-*' | wc -l)" "0"
 
+    # --- SELinux labels: required on an enforcing guest -----------------------------------------------------
+    setxl() { python3 -c 'import os, sys; os.setxattr(sys.argv[1], "security.selinux", sys.argv[2].encode() + b"\0")' "$1" "$2"; }
+    LBL=system_u:object_r:modules_conf_t:s0
+    ROOT="$F/sel"; mkdir -p "$ROOT/etc/selinux" "$ROOT/etc/modprobe.d"; echo ref > "$ROOT/etc/modprobe.d/ref.conf"
+    printf 'SELINUX=enforcing\n' > "$ROOT/etc/selinux/config"
+    ERROR_TEXT=""; label_for_new_file "$ROOT/etc/modprobe.d/ref.conf" /etc/modprobe.d/v.conf; rc=$?
+    expect_eq "selinux: enforcing guest, reference label unreadable: refused" "$rc" "1"
+    expect_in "selinux: refusal explained" "$ERROR_TEXT" "enforces SELinux"
+    printf 'SELINUX=permissive\n' > "$ROOT/etc/selinux/config"
+    label_for_new_file "$ROOT/etc/modprobe.d/ref.conf" /etc/modprobe.d/v.conf; rc=$?
+    expect_eq "selinux: permissive guest, label unreadable: warning only" "$rc:$NEW_LABEL" "0:"
+    printf 'SELINUX=enforcing\n' > "$ROOT/etc/selinux/config"; setxl "$ROOT/etc/modprobe.d/ref.conf" "$LBL"
+    label_for_new_file "$ROOT/etc/modprobe.d/ref.conf" /etc/modprobe.d/v.conf; rc=$?
+    expect_eq "selinux: enforcing guest, reference labeled: label taken" "$rc:$NEW_LABEL" "0:$LBL"
+    replace_file "$ROOT/etc/modprobe.d/new.conf" "$F/r.new" "" "$LBL"; rc=$?
+    expect_eq "selinux: created file labeled and verified" "$rc:$(read_label "$ROOT/etc/modprobe.d/new.conf")" "0:$LBL"
+    out=$( write_label() { return 1; }; replace_file "$ROOT/etc/modprobe.d/fail.conf" "$F/r.new" "" "$LBL"; echo "$?:$([ -e "$ROOT/etc/modprobe.d/fail.conf" ] && echo created || echo absent)" )
+    expect_eq "selinux: label that cannot be set: write fails, file not created" "$out" "1:absent"
+    out=$( read_label() { echo other_u:object_r:etc_t:s0; }; replace_file "$ROOT/etc/modprobe.d/fail.conf" "$F/r.new" "" "$LBL"; echo "$?:$([ -e "$ROOT/etc/modprobe.d/fail.conf" ] && echo created || echo absent)" )
+    expect_eq "selinux: label that does not read back: write fails, file not created" "$out" "1:absent"
+    expect_eq "selinux: no temporary file left" "$(find "$ROOT/etc/modprobe.d" -name '*mana-fix-*' | wc -l)" "0"
+
+    # --- guest manifest copy ---------------------------------------------------------------------------------
+    ROOT="$F/noselinux"; BACKUP_DIR="$F/bk2"; GUEST_BACKUP="$F/gb"; mkdir -p "$BACKUP_DIR" "$GUEST_BACKUP"
+    MANIFEST_ENTRIES=""; MANIFEST_CREATED=2026-01-01T00:00:00Z; GUEST_COPY_INCOMPLETE=0; GUEST_MANIFEST_STALE=0
+    write_manifest applied >/dev/null
+    expect_eq "guest manifest: copied, status complete" "$(guest_copy_status):$(cmp -s "$BACKUP_DIR/manifest.tsv" "$GUEST_BACKUP/manifest.tsv" && echo same)" "complete:same"
+    out=$( cp() { return 1; }; write_manifest applied >/dev/null; echo "$?:$(guest_copy_status):$([ -e "$GUEST_BACKUP/manifest.tsv" ] && echo present || echo removed)" )
+    expect_eq "guest manifest: failed copy marks the copy incomplete and removes the old manifest" "$out" "0:incomplete:removed"
+    echo old > "$GUEST_BACKUP/manifest.tsv"
+    out=$( cp() { return 1; }; rm() { return 1; }; write_manifest applied >/dev/null; echo "$(guest_copy_status)" )
+    expect_eq "guest manifest: failed copy that cannot be removed is reported stale" "$out" "stale"
+    GUEST_BACKUP=""; expect_eq "guest manifest: no guest copy" "$(guest_copy_status)" "none"
+
     # --- guest paths and manifests -------------------------------------------------------------------------
     ROOT="$F/root"; mkdir -p "$ROOT/etc/modprobe.d" "$ROOT/boot/grub" "$F/elsewhere"
     ln -s "$F/elsewhere" "$ROOT/etc/default"
@@ -386,6 +420,7 @@ expect_in "A repair: rebuilt image carries the commented rule" "$(cat "$R/boot/i
 expect_in "A repair: guest copy of the manifest" "$(ls "$R$B1" 2>/dev/null)" "manifest.tsv"
 expect_eq "A repair: guest manifest equals the repair VM manifest" "$(sha256sum < "$R$B1/manifest.tsv")" "$(sha256sum < "$B1/manifest.tsv")"
 expect_in "A repair: manifest state applied" "$(cat "$B1/manifest.tsv")" $'#state\tapplied'
+expect_eq "A repair: result reports a complete guest copy" "$(field guestBackup)" "complete"
 detach "$L" ubuntu
 
 run_fix "$L" Repair
@@ -639,6 +674,30 @@ expect_in "M linked initramfs: explained" "$(field error)" "reached through a sy
 attach "$L" linkimg
 expect_eq "M linked initramfs: rule untouched" "$(cat "$R/etc/modprobe.d/m.conf")" "blacklist mana"
 detach "$L" linkimg
+losetup -d "$L"
+
+# --- Case N: enforcing SELinux guest whose labels cannot be read: refused before any write ----------------------
+L=$(new_guest selnolabel ubuntu yes); R="$WORK/selnolabel.mnt"
+mkdir -p "$R/etc/selinux" "$R/usr/lib/modprobe.d"; printf 'SELINUX=enforcing\nSELINUXTYPE=targeted\n' > "$R/etc/selinux/config"
+printf 'options e2e_dummy flag=1\ninstall mana /bin/false\n' > "$R/usr/lib/modprobe.d/vendor.conf"
+detach "$L" selnolabel
+run_fix "$L" Repair
+expect_eq "N enforcing, no labels: refused" "$(field outcome)" "Refused"
+expect_in "N enforcing, no labels: explained" "$(field error)" "enforces SELinux"
+attach "$L" selnolabel
+[ -e "$R/etc/modprobe.d/vendor.conf" ]; check "N enforcing, no labels: no override created" $((1 - $?)) "override created"
+[ -e "$R/var/lib/azure-vm-repair" ]; check "N enforcing, no labels: no backup written to the guest" $((1 - $?)) "backup dir created"
+detach "$L" selnolabel
+losetup -d "$L"
+
+# --- Case O: permissive SELinux guest whose labels cannot be read: repaired with a restorecon warning -------------
+L=$(new_guest selperm ubuntu yes); R="$WORK/selperm.mnt"
+mkdir -p "$R/etc/selinux" "$R/usr/lib/modprobe.d"; printf 'SELINUX=permissive\nSELINUXTYPE=targeted\n' > "$R/etc/selinux/config"
+printf 'options e2e_dummy flag=1\ninstall mana /bin/false\n' > "$R/usr/lib/modprobe.d/vendor.conf"
+detach "$L" selperm
+run_fix "$L" Repair
+expect_eq "O permissive, no labels: repaired" "$(field outcome)" "Repaired"
+expect_in "O permissive, no labels: restorecon advised" "$OUT" "restorecon -v /etc/modprobe.d/vendor.conf"
 losetup -d "$L"
 
 rm -rf "$WORK"
