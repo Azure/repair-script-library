@@ -893,12 +893,12 @@ apply_staged() {
 
 module_exists() {   # $1=kernel $2=module name; true when the module is a loadable file (not built in)
     local d host
-    # /lib is a link to /usr/lib on merged-/usr distributions; the real directory is used.
+    # /lib is a link to /usr/lib on merged-/usr distributions, so only real directories are searched; on others both
+    # can exist and either may hold the module, so every candidate is checked before answering no.
     for d in "/usr/lib/modules/$1" "/lib/modules/$1"; do
         host=$(guest_path "$d") || continue
         [ -d "$host" ] || continue
         find "$host" -name "$2.ko*" -print -quit 2>/dev/null | grep -q . && return 0
-        return 1
     done
     return 1
 }

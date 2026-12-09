@@ -24,8 +24,9 @@ cleanup_fixtures() {
         printf '%s\n' "$STATE_BEFORE" | grep -qxF "$d" || rm -rf "$d"
     done
     rmdir /var/lib/azure-vm-repair 2>/dev/null || true
-    for m in $(findmnt -rn -o TARGET | grep -E "^($WORK|/tmp/mana-fix-root-)" | sort -r); do umount "$m" 2>/dev/null; done
-    for l in $(losetup -a 2>/dev/null | grep "$WORK" | cut -d: -f1); do losetup -d "$l" 2>/dev/null; done
+    # Literal prefix matches: $WORK comes from mktemp and its '.' must not act as a regex wildcard.
+    for m in $(findmnt -rn -o TARGET | awk -v w="$WORK/" 'index($0, w) == 1 || index($0, "/tmp/mana-fix-root-") == 1' | sort -r); do umount "$m" 2>/dev/null; done
+    for l in $(losetup -a 2>/dev/null | grep -F "($WORK/" | cut -d: -f1); do losetup -d "$l" 2>/dev/null; done
 }
 trap cleanup_fixtures EXIT
 
@@ -302,6 +303,12 @@ EOF
     expect_eq "guest_read_path: .. stops at the guest root" "$(guest_read_path /usr/lib/up/modprobe.d)" "$ROOT/etc/modprobe.d"
     ln -s loop1 "$ROOT/loop2"; ln -s loop2 "$ROOT/loop1"
     guest_read_path /loop1/x >/dev/null; rc=$?; expect_eq "guest_read_path: link loop refused" "$rc" "1"
+    # Non-merged /usr: /usr/lib/modules/K exists without the module, /lib/modules/K holds it.
+    rm -f "$ROOT/lib"; mkdir -p "$ROOT/usr/lib/modules/6.1.0-9" "$ROOT/lib/modules/6.1.0-9/kernel/drivers/scsi"
+    : > "$ROOT/lib/modules/6.1.0-9/kernel/drivers/scsi/hv_storvsc.ko.xz"
+    module_exists 6.1.0-9 hv_storvsc; rc=$?; expect_eq "module_exists: found in the second modules directory" "$rc" "0"
+    module_exists 6.1.0-9 nvme; rc=$?; expect_eq "module_exists: absent everywhere" "$rc" "1"
+    rm -rf "$ROOT/lib"; ln -s usr/lib "$ROOT/lib"
     echo new > "$ROOT/boot/grub/grub.cfg"; echo old > "$F/001.bak"; echo override > "$ROOT/etc/modprobe.d/o.conf"
     GUEST_UUID=u1
     mk() { printf '#schema\t%s\n#osPartitionUuid\t%s\n' "$1" "$2" > "$F/manifest.tsv"; shift 2; printf '%s\n' "$@" >> "$F/manifest.tsv"; }
