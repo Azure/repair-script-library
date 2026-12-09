@@ -43,7 +43,8 @@
 #   the file it replaces (a created /etc/modprobe.d override gets the label of an existing modprobe.d file), because
 #   the repair VM cannot label it and an unlabeled file is unreadable to the confined guest services. Each label is
 #   read back before the file is put in place. On an enforcing guest a label that cannot be read or set refuses Repair
-#   before any change, and one that fails while writing fails Repair; on a permissive guest it is a warning. The result
+#   before any change, and one that fails while writing fails Repair; on a permissive guest it is a warning. The mode
+#   is read from /etc/selinux/config, made enforcing when a boot source sets enforcing=1. The result
 #   reports guestBackup (complete, incomplete, stale or none): when the guest-disk copy is not complete, the rollback
 #   guidance says to roll back on the repair VM, and a guest manifest that could not be updated is removed.
 #
@@ -411,9 +412,21 @@ sha_of() { if [ -e "$1" ]; then sha256sum "$1" | cut -d' ' -f1; else echo "-"; f
 # On an enforcing guest a file without its label is unreadable to confined services, so a label that cannot be set
 # and verified is a failure; on a permissive guest it is a warning (restorecon fixes it after boot).
 guest_selinux_mode() {   # prints enforcing, permissive or nothing
-    local c
+    local c mode g h
     c=$(guest_path /etc/selinux/config) || return 0
-    sed -n 's/^[[:space:]]*SELINUX=\(enforcing\|permissive\).*/\1/p' "$c" 2>/dev/null | tail -n1
+    mode=$(sed -n 's/^[[:space:]]*SELINUX=\(enforcing\|permissive\).*/\1/p' "$c" 2>/dev/null | tail -n1)
+    # enforcing=1 on the kernel command line overrides a permissive config. Only ever made stricter: selinux=0 or
+    # enforcing=0 in some boot source is not trusted to relax the policy, since another entry may not carry it.
+    if [ "$mode" = permissive ]; then
+        while IFS= read -r g; do
+            h=$(guest_path "$g") || continue
+            [ -f "$h" ] || continue
+            if grep -vE '^[[:space:]]*#' "$h" 2>/dev/null | grep -qE '(^|[^A-Za-z0-9_.])enforcing=1([^0-9]|$)'; then
+                mode=enforcing; break
+            fi
+        done < <(cmdline_candidates)
+    fi
+    printf '%s' "$mode"
     return 0
 }
 guest_selinux() { [ -n "$(guest_selinux_mode)" ]; }
@@ -957,7 +970,14 @@ restore_image() {   # $1=guest image path $2=SELinux label of the original image
     if host=$(guest_path "$1") && [ -n "$name" ] && [ -f "$BACKUP_DIR/$name" ] \
         && replace_file "$host" "$BACKUP_DIR/$name" "$BACKUP_DIR/$name" && [ "$(sha_of "$host")" = "$(sha_of "$BACKUP_DIR/$name")" ]; then
         # The image the tool wrote is a new file; the original's label goes back with the original content.
-        if [ -n "${2:-}" ] && guest_selinux; then write_label "$host" "$2" || Log-Warning "Could not set the SELinux label of $1; run 'restorecon -v $1' on the guest after it boots."; fi
+        if [ -n "${2:-}" ] && guest_selinux; then
+            if ! { write_label "$host" "$2" && [ "$(read_label "$host")" = "$2" ]; }; then
+                if guest_enforcing; then
+                    ERROR_TEXT="$ERROR_TEXT The original $1 is back but without its SELinux label $2: after the guest boots, run 'restorecon -v $1' (GRUB reads the image without SELinux, so boot is not affected)."
+                fi
+                Log-Warning "Could not set the SELinux label of $1; run 'restorecon -v $1' on the guest after it boots."
+            fi
+        fi
         Log-Warning "Restored the original $1."
         MANIFEST_ENTRIES=$(printf '%s' "$MANIFEST_ENTRIES" | awk -F'\t' -v g="$1" '$2 != g')
         [ -n "$MANIFEST_ENTRIES" ] && MANIFEST_ENTRIES="${MANIFEST_ENTRIES}"$'\n'

@@ -234,6 +234,47 @@ EOF
     expect_eq "selinux: label that does not read back: write fails, file not created" "$out" "1:absent"
     expect_eq "selinux: no temporary file left" "$(find "$ROOT/etc/modprobe.d" -name '*mana-fix-*' | wc -l)" "0"
 
+    # enforcing=1 on the kernel command line makes a permissive config enforcing; it never relaxes one.
+    mkdir -p "$ROOT/etc/default"; printf 'SELINUX=permissive\n' > "$ROOT/etc/selinux/config"
+    printf 'GRUB_CMDLINE_LINUX="quiet"\n# GRUB_CMDLINE_LINUX="enforcing=1"\n' > "$ROOT/etc/default/grub"
+    expect_eq "selinux: permissive config, commented enforcing=1 ignored" "$(guest_selinux_mode)" "permissive"
+    printf 'GRUB_CMDLINE_LINUX="quiet enforcing=1"\n' > "$ROOT/etc/default/grub"
+    expect_eq "selinux: permissive config, enforcing=1 on the command line" "$(guest_selinux_mode)" "enforcing"
+    printf 'SELINUX=enforcing\n' > "$ROOT/etc/selinux/config"; printf 'GRUB_CMDLINE_LINUX="enforcing=0"\n' > "$ROOT/etc/default/grub"
+    expect_eq "selinux: enforcing=0 does not relax an enforcing config" "$(guest_selinux_mode)" "enforcing"
+    rm -f "$ROOT/etc/default/grub"
+
+    # The rebuilt initramfs cannot be labeled on an enforcing guest: Repair fails, the original image goes back, and a
+    # label that cannot be restored on it is named in the error with the restorecon step. chroot is stubbed.
+    BI="$F/bi"; ROOT="$BI/root"; mkdir -p "$ROOT/etc/selinux" "$ROOT/boot" "$ROOT/etc/modprobe.d"
+    printf 'SELINUX=enforcing\n' > "$ROOT/etc/selinux/config"
+    echo original > "$ROOT/boot/initrd.img-6.8.0-9"; setxl "$ROOT/boot/initrd.img-6.8.0-9" system_u:object_r:boot_t:s0
+    out=$(
+        BACKUP_DIR="$BI/bk"; mkdir -p "$BACKUP_DIR"; WORK_DIR="$BI"; GUEST_BACKUP=""; MANIFEST_ENTRIES=""; MANIFEST_CREATED=x
+        DET_JSON='{"guest":{"newestKernel":"6.8.0-9","kernels":[{"version":"6.8.0-9","mana":"present-module","hvNetvsc":"present-module"}]}}'
+        INITRAMFS_IMAGE=/boot/initrd.img-6.8.0-9; INITRAMFS_LABEL=system_u:object_r:boot_t:s0; ERROR_TEXT=""
+        bind_for_chroot() { return 0; }
+        module_exists() { [ "$2" = hv_storvsc ]; }
+        chroot() {
+            shift
+            case "$*" in
+                *"command -v update-initramfs"*) return 0 ;;
+                update-initramfs*) rm -f "$ROOT/boot/initrd.img-6.8.0-9"; echo rebuilt > "$ROOT/boot/initrd.img-6.8.0-9" ;;
+                lsinitramfs*) printf 'usr/lib/modules/6.8.0-9/kernel/drivers/scsi/hv_storvsc.ko.zst\n' ;;
+                *) return 1 ;;
+            esac
+        }
+        write_label() { return 1; }
+        rebuild_initramfs >/dev/null 2>&1; rc=$?
+        printf '%s|%s|%s|%s' "$rc" "$(cat "$ROOT/boot/initrd.img-6.8.0-9")" "$ERROR_TEXT" "$MANIFEST_ENTRIES"
+    )
+    IFS='|' read -r b_rc b_content b_err b_manifest <<< "$out"
+    expect_eq "rebuild label failure: Repair step fails" "$b_rc" "1"
+    expect_eq "rebuild label failure: original image back" "$b_content" "original"
+    expect_in "rebuild label failure: names the label" "$b_err" "Could not set the SELinux label system_u:object_r:boot_t:s0 on the rebuilt"
+    expect_in "rebuild label failure: restorecon step in the error (original not relabeled)" "$b_err" "restorecon -v /boot/initrd.img-6.8.0-9"
+    expect_eq "rebuild label failure: restored image dropped from the journal" "$b_manifest" ""
+
     # --- guest manifest copy ---------------------------------------------------------------------------------
     ROOT="$F/noselinux"; BACKUP_DIR="$F/bk2"; GUEST_BACKUP="$F/gb"; mkdir -p "$BACKUP_DIR" "$GUEST_BACKUP"
     MANIFEST_ENTRIES=""; MANIFEST_CREATED=2026-01-01T00:00:00Z; GUEST_COPY_INCOMPLETE=0; GUEST_MANIFEST_STALE=0
