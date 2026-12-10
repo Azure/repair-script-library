@@ -57,6 +57,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/test-win-fix-mana-dr
 merge: Repair on a disabled-service and a driver-missing copy, then boot the source VM on the repaired disk and
 confirm the MANA adapter binds, and Rollback on a repaired copy.
 
+Changes to `linux-fix-mana-driver.sh` or its `map.json` entry must also pass its fixture test, as root on Linux or
+WSL, with both gawk and mawk (put a directory whose `awk` links to `mawk` first on `PATH` for the second run). It
+builds loop-device disks and runs the script end to end: Report, Repair, Rollback, Rollback again, Repair again,
+Rollback from the copy on the guest disk, a tampered file, a rebuilt initramfs missing its storage driver, a kernel
+without mana, and a rule file that is a symbolic link. It also covers the refusals that must leave the guest unchanged
+(a linked rule file next to a regular one, a linked grub defaults file, a linked initramfs), quoted
+`module_blacklist="…"` values, an EFI system partition that fstab does not name, and the parameters as
+`az vm repair run` passes them (one space-free token: `rollback=<dir>` arrives as the bare directory). The initramfs rebuild runs in a real chroot against a copied
+`/bin/sh` and stand-in `update-initramfs`, `dracut`, `lsinitramfs` and `lsinitrd`. Test-created directories under
+`/var/lib/azure-vm-repair` are removed afterwards.
+
+```bash
+sudo bash ./tests/test-linux-fix-mana-driver.sh .
+```
+
+`linux-fix-mana-driver` writes to the guest, so a change to its write behavior also needs live validation before
+merge: Repair, Rollback and Repair again on a copy of a real OS disk for each supported distribution, then boot the
+source VM on the repaired disk on a MANA size and confirm the mana driver is loaded.
+
 ## Generation 1 to Generation 2 conversion merge gates
 
 Changes to `win-convert-gen1-to-gen2.ps1` or its `map.json` entry must pass both tests from the
