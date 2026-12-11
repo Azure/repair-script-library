@@ -1,7 +1,7 @@
 #########################################################################################################
 #
 # .SYNOPSIS
-#   Read-only check of whether a Windows OS disk is ready for MANA (Microsoft Azure Network Adapter) hosts. v1.0.0
+#   Read-only check of whether a Windows OS disk is ready for MANA (Microsoft Azure Network Adapter) hosts. v1.1.0
 #
 # .DESCRIPTION
 #   Runs on the repair VM against the source VM's OS disk attached as a data disk. Reports whether the
@@ -25,6 +25,13 @@
 #   A missing MANA driver loses accelerated networking but, as long as netvsc is healthy, the VM still
 #   reaches the network through the synthetic adapter. problems tells the two cases apart.
 #
+#   Also reports the MANA driver version: the one installed on each MANA device Windows has seen (from the
+#   device's driver key under Control\Class) and the versions staged in the driver store. The lowest installed
+#   version, or else the newest staged one, is compared with the approved version policy, which is empty until
+#   agreed with the MANA and Networking SMEs, or with MinimumManaDriverVersion when given. The result is
+#   guest[].manaDriverVersion.status: not-installed, not-evaluated, compatible, outdated, known-bad or unknown. An
+#   outdated, known-bad or unknown version is a risk indicator only; it never changes the verdict.
+#
 #   Emits one machine-readable JSON line prefixed with [MANA-EVIDENCE-JSON], with the same verdict
 #   vocabulary as linux-detect-mana-readiness: READY, NOT_READY or UNKNOWN. A fact that could not be
 #   established is reported as unknown, never as missing.
@@ -40,13 +47,19 @@
 #   [Optional] Restrict inspection to one drive letter (e.g. F). Default: inspect every Windows
 #   installation found on attached data disks.
 #
+# .PARAMETER MinimumManaDriverVersion
+#   [Optional] A MANA driver version to compare with, as two to four dotted numbers (e.g. 2.0.18.52), used in
+#   place of the policy minimum. An installed version below it is reported as mana-driver-version-below-minimum.
+#
 # .EXAMPLE
 #   az vm repair run -g sourceRG -n problemVM --run-id win-detect-mana-readiness --run-on-repair --verbose
+#   az vm repair run -g sourceRG -n problemVM --run-id win-detect-mana-readiness --run-on-repair --parameters MinimumManaDriverVersion=2.0.18.52 --verbose
 #
 #########################################################################################################
 
 Param(
-    [Parameter(Mandatory = $false)][string]$OsDriveLetter = ''
+    [Parameter(Mandatory = $false)][string]$OsDriveLetter = '',
+    [Parameter(Mandatory = $false)][string]$MinimumManaDriverVersion = ''
 )
 
 # Initialize script
@@ -67,6 +80,9 @@ try {
     Log-Output "START: Running script $scriptName (read-only)" | Tee-Object -FilePath $logFile -Append
     New-Item -Path $evidenceRoot -ItemType Directory -Force | Out-Null
     Log-Output "Evidence directory: $evidenceRoot" | Tee-Object -FilePath $logFile -Append
+    if ($MinimumManaDriverVersion -and -not (Test-ManaDriverVersionText -Text $MinimumManaDriverVersion)) {
+        throw "MinimumManaDriverVersion must be two to four dotted numbers, for example 2.0.18.52."
+    }
 
     if ($OsDriveLetter) {
         $osDrives = @($OsDriveLetter.TrimEnd(':'))
@@ -95,7 +111,7 @@ try {
         }
 
         $finding = [ordered]@{ osDrive = $drive; diskReadOnly = $diskReadOnly }
-        $assessment = Get-ManaOfflineAssessment -WindowsRoot $windowsRoot
+        $assessment = Get-ManaOfflineAssessment -WindowsRoot $windowsRoot -MinimumManaDriverVersion $MinimumManaDriverVersion
         ForEach ($key in $assessment.Keys) { $finding[$key] = $assessment[$key] }
         ForEach ($warning in $finding.readWarnings) {
             Log-Warning "${drive}: $warning" | Tee-Object -FilePath $logFile -Append
@@ -106,6 +122,13 @@ try {
         ForEach ($pkg in $finding.manaPackages) {
             Log-Output "${drive}: MANA package $($pkg.package) DriverVer=$($pkg.driverVer) services=$($pkg.services -join ',')" | Tee-Object -FilePath $logFile -Append
         }
+        $version = $finding.manaDriverVersion
+        ForEach ($item in @($version.installed)) {
+            Log-Output "${drive}: installed MANA driver $($item.version) ($($item.infPath), $($item.driverDate)) on $($item.device)" | Tee-Object -FilePath $logFile -Append
+        }
+        $versionLine = "${drive}: MANA driver version status $($version.status) (from $($version.evidenceSource); evaluated $($version.evaluatedVersion); minimum $(if ($version.minimumVersion) { "$($version.minimumVersion) [$($version.policySource)]" } else { 'none' }))$(if ($version.reason) { ": $($version.reason)" })"
+        if (@('outdated', 'known-bad', 'unknown') -contains $version.status) { Log-Warning $versionLine | Tee-Object -FilePath $logFile -Append }
+        else { Log-Output $versionLine | Tee-Object -FilePath $logFile -Append }
 
         if ($finding.verdict -eq 'READY') {
             Log-Output "${drive}: READY for MANA hosts." | Tee-Object -FilePath $logFile -Append
@@ -125,6 +148,11 @@ try {
     if (@($findings | Where-Object { @($_.optionalDevicesWithoutDriver).Count }).Count) { $riskIndicators += 'mana-optional-device-without-driver' }
     # The assessment used Select\Default, the next normal boot; the configuration that last ran (Current) differs.
     if (@($findings | Where-Object { $_.currentControlSet -and $_.controlSet -and $_.currentControlSet -ne $_.controlSet }).Count) { $riskIndicators += 'control-set-default-differs-from-current' }
+    # Driver version findings never change the verdict: no version policy is approved yet, and no repair updates a driver.
+    $versionStatuses = @($findings | ForEach-Object { $_.manaDriverVersion.status })
+    if ($versionStatuses -contains 'outdated') { $riskIndicators += 'mana-driver-version-below-minimum' }
+    if ($versionStatuses -contains 'known-bad') { $riskIndicators += 'mana-driver-version-known-bad' }
+    if ($versionStatuses -contains 'unknown') { $riskIndicators += 'mana-driver-version-unknown' }
 
     $evidence = [ordered]@{
         schemaVersion  = '1.0'
