@@ -29,7 +29,7 @@ ForEach ($path in $sourceScript, $helperPath) {
     Assert-True ($parseErrors.Count -eq 0) "$path must parse cleanly: $($parseErrors | Out-String)"
 }
 . $helperPath
-ForEach ($name in 'Get-InfDriverFact', 'Get-OfflineDriverPackage', 'Resolve-ManaServiceBinaryPath', 'Get-OfflineServiceState', 'Get-ManaDriveAssessment', 'Get-OverallVerdict', 'Get-ManaOfflineAssessment') {
+ForEach ($name in 'Get-InfDriverFact', 'Get-OfflineDriverPackage', 'Resolve-ManaServiceBinaryPath', 'Get-OfflineServiceState', 'Get-ManaDriveAssessment', 'Get-OverallVerdict', 'Get-ManaOfflineAssessment', 'ConvertTo-ManaDriverVersion', 'Get-OfflineInstalledDriver', 'Get-ManaDriverVersionStatus') {
     Assert-True ([bool](Get-Command $name -ErrorAction SilentlyContinue)) "ManaReadiness.ps1 must define $name."
 }
 # The helper is also dot-sourced by win-fix-mana-driver next to Use-OfflineRegistryHive.ps1; a shared name would
@@ -311,6 +311,60 @@ Assert-Equal 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00,PCI\VEN_1414&DEV_00BA&REV_00
 Assert-Equal 0 @($devices[1].hardwareIds).Count 'A device without ID values has no IDs, so matching falls back to its instance ID.'
 Write-Host "PASS: $($deviceCases.Count + 4) MANA device-instance cases and offline device enumeration with HardwareID/CompatibleIDs."
 
+# --- MANA driver version (ADO 41141289) ------------------------------------------------------------
+Assert-Equal '2.0.18.52' "$(ConvertTo-ManaDriverVersion -Text '2.0.18.52')" 'A DriverVersion value parses.'
+Assert-Equal '2.0.18.52' "$(ConvertTo-ManaDriverVersion -Text '01/02/2026,2.0.18.52')" 'An INF DriverVer parses to its version part.'
+Assert-True ($null -eq (ConvertTo-ManaDriverVersion -Text '01/02/2026')) 'A DriverVer without a version is not a version.'
+Assert-True ($null -eq (ConvertTo-ManaDriverVersion -Text '2.0.x')) 'Text that is not a version is not parsed.'
+Assert-True ((Test-ManaDriverVersionText -Text '2.0.18.52') -and -not (Test-ManaDriverVersionText -Text '2.0.18.52;calc') -and -not (Test-ManaDriverVersionText -Text '')) 'Only dotted numbers are accepted as a minimum.'
+
+$netClass = '{4d36e972-e325-11ce-bfc1-08002be10318}\0001'
+$classReader = [pscustomobject]@{ Values = @{
+        "ControlSet001\Control\Class\$netClass|DriverVersion" = '2.0.18.52'
+        "ControlSet001\Control\Class\$netClass|DriverDate"    = '1-2-2026'
+        "ControlSet001\Control\Class\$netClass|InfPath"       = 'oem12.inf'
+        "ControlSet001\Control\Class\$netClass|ProviderName"  = 'Microsoft'
+    } }
+$classReader | Add-Member ScriptMethod ReadString { Param($key, $name) $this.Values["$key|$name"] }
+$installedDriver = Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey $netClass
+Assert-Equal '2.0.18.52|oem12.inf|Microsoft' "$($installedDriver.driverVersion)|$($installedDriver.infPath)|$($installedDriver.providerName)" 'The installed driver is read from the device''s Control\Class key.'
+Assert-True ($null -eq (Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey '{4d36e972-e325-11ce-bfc1-08002be10318}\0002')) 'A driver key with no values means no installed driver.'
+Assert-True ($null -eq (Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey '')) 'A device without a Driver value has no installed driver.'
+Assert-True ((Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey '..\..\Services\x').readError -match 'not a Control\\Class key') 'A Driver value of another shape is not followed.'
+
+function New-VersionFinding {
+    Param([object[]]$Installed = @(), [object[]]$Packages = @(), [bool]$StoreFound = $true, [bool]$HiveRead = $true)
+    $devices = @(for ($i = 0; $i -lt $Installed.Count; $i++) {
+            [pscustomobject]@{ path = "MANA_BUS\VEN_1414&ROLE_004C\$i"; installedDriver = $(if ($null -eq $Installed[$i]) { $null } else { [pscustomobject]@{ driverVersion = $Installed[$i]; driverDate = $null; infPath = 'oem1.inf'; providerName = 'Microsoft'; readError = $null } }) }
+        })
+    return [pscustomobject]@{ manaDevices = $devices; manaPackages = $Packages; driverStoreFound = $StoreFound; systemHiveRead = $HiveRead }
+}
+$emptyPolicy = [pscustomobject]@{ source = ''; minimumVersion = ''; knownBad = @() }
+$stagedNew = [pscustomobject]@{ package = 'manavf.inf_new'; driverVer = '05/01/2026,2.1.0.10'; payload = 'complete' }
+$stagedOld = [pscustomobject]@{ package = 'manavf.inf_old'; driverVer = '01/02/2025,2.0.10.1'; payload = 'complete' }
+$stagedBroken = [pscustomobject]@{ package = 'manavf.inf_broken'; driverVer = '06/01/2026,9.9.9.9'; payload = 'incomplete' }
+$versionCases = @(
+    @{ name = 'shipped policy is empty: installed version not evaluated'; finding = (New-VersionFinding -Installed '2.0.18.52'); min = ''; policy = $ManaDriverVersionPolicy; expect = 'not-evaluated|installed|2.0.18.52' }
+    @{ name = 'no driver installed or staged'; finding = (New-VersionFinding); min = ''; policy = $emptyPolicy; expect = 'not-installed|none|' }
+    @{ name = 'lowest installed version below the operator minimum'; finding = (New-VersionFinding -Installed '2.0.18.52', '2.1.0.10'); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|installed|2.0.18.52' }
+    @{ name = 'installed version at the minimum'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|installed|2.1.0.0' }
+    @{ name = 'nothing installed: newest usable staged package evaluated, incomplete package ignored'; finding = (New-VersionFinding -Packages $stagedOld, $stagedNew, $stagedBroken); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|driver-store|2.1.0.10' }
+    @{ name = 'a device not yet bound does not count as installed'; finding = (New-VersionFinding -Installed @($null) -Packages $stagedOld); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|driver-store|2.0.10.1' }
+    @{ name = 'known-bad version from the policy'; finding = (New-VersionFinding -Installed '2.0.18.52'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = ''; knownBad = @('2.0.18.52') }; expect = 'known-bad|installed|2.0.18.52' }
+    @{ name = 'policy minimum, no operator minimum'; finding = (New-VersionFinding -Installed '2.0.18.52'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = '2.1.0.0'; knownBad = @() }; expect = 'outdated|installed|2.0.18.52' }
+    @{ name = 'unreadable installed version is unknown, never compatible'; finding = (New-VersionFinding -Installed ''); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|installed|' }
+    @{ name = 'unreadable SYSTEM hive is unknown'; finding = (New-VersionFinding -Packages $stagedNew -HiveRead $false); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|none|' }
+    @{ name = 'unreadable driver store with nothing installed is unknown'; finding = (New-VersionFinding -StoreFound $false); min = ''; policy = $emptyPolicy; expect = 'unknown|none|' }
+)
+ForEach ($case in $versionCases) {
+    $status = Get-ManaDriverVersionStatus -Finding $case.finding -MinimumVersion $case.min -Policy $case.policy
+    Assert-Equal $case.expect "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" "Driver version: $($case.name)."
+}
+$status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Installed '2.0.18.52') -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-True ($status.policySource -eq 'operator' -and $status.reason -match 'below the minimum 2\.1\.0\.0') 'An operator minimum is named as the source and in the reason.'
+Assert-Equal '' "$($ManaDriverVersionPolicy.minimumVersion)$(@($ManaDriverVersionPolicy.knownBad) -join '')" 'No version policy is shipped until the SMEs approve one.'
+Write-Host "PASS: $($versionCases.Count + 10) MANA driver version cases (parsing, installed driver key, status against a policy or an operator minimum)."
+
 # --- A SYSTEM reader that fails to close invalidates what it read ----------------------------------
 $assessRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mana-win-dispose-" + [guid]::NewGuid().ToString('N'))
 try {
@@ -472,6 +526,11 @@ namespace RslManaTest
             "$vfKey|ConfigFlags"                     = [uint32]0x20
             "$vfKey|HardwareID"                      = [string[]]@('PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00', 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414', 'PCI\VEN_1414&DEV_00BA&CC_020000', 'PCI\VEN_1414&DEV_00BA&CC_0200')
             "$vfKey|CompatibleIDs"                   = [string[]]@('PCI\VEN_1414&DEV_00BA&REV_00', 'PCI\VEN_1414&DEV_00BA', 'PCI\VEN_1414&CC_020000', 'PCI\VEN_1414&CC_0200')
+            # The driver Plug and Play installed on the VF: its software key under Control\Class.
+            "$vfKey|Driver"                          = '{4d36e97d-e325-11ce-bfc1-08002be10318}\0007'
+            'ControlSet002\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}\0007|DriverVersion' = '2.0.18.52'
+            'ControlSet002\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}\0007|DriverDate'    = '1-1-2026'
+            'ControlSet002\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}\0007|InfPath'       = 'oem7.inf'
         }
         [RslManaTest.HiveWriter]::Save((Join-Path $realWindows 'System32\config\SYSTEM'), $values)
 
@@ -489,6 +548,10 @@ namespace RslManaTest
         Assert-Equal 'ControlSet002|ControlSet001' "$($result.controlSet)|$($result.currentControlSet)" 'The real hive is assessed in its Select\Default control set.'
         Assert-Equal 'PCI\VEN_1414&DEV_00BA&REV_00' (@($result.manaDevices[0].hardwareIds) | Where-Object { $_ -eq 'PCI\VEN_1414&DEV_00BA&REV_00' }) 'The VF''s CompatibleIDs are read from the hive.'
         Assert-Equal 'READY' $result.verdict "The healthy next-boot control set with a revision-matched, reinstall-flagged VF is READY (problems: $($result.problems -join ';'); unknowns: $($result.unknowns -join ';'))."
+        Assert-Equal '2.0.18.52|oem7.inf' "$($result.manaDevices[0].installedDriver.driverVersion)|$($result.manaDevices[0].installedDriver.infPath)" 'The installed driver is read from the real hive through the device''s Driver value.'
+        Assert-Equal 'not-evaluated|installed|2.0.18.52' "$($result.manaDriverVersion.status)|$($result.manaDriverVersion.evidenceSource)|$($result.manaDriverVersion.evaluatedVersion)" 'With no policy the installed version is reported but not evaluated.'
+        $result = Get-ManaOfflineAssessment -WindowsRoot $realWindows -MinimumManaDriverVersion '2.1.0.0'
+        Assert-True ($result.manaDriverVersion.status -eq 'outdated' -and $result.verdict -eq 'READY' -and @($result.problems).Count -eq 0) 'An outdated driver is reported without changing the verdict or the problems.'
         Write-Host 'PASS: a real offreg hive: ReadMultiString, Select\Default selection and HardwareID/CompatibleIDs matching.'
     }
     finally { Remove-Item -LiteralPath $realRoot -Recurse -Force -ErrorAction SilentlyContinue }
@@ -505,5 +568,7 @@ Assert-True ($helperText -match 'Open-OfflineRegistryReader') 'Hives must be rea
 Assert-True ($sourceText -match '\[MANA-EVIDENCE-JSON\]') 'The detector must emit the shared MANA evidence marker.'
 Assert-True ($sourceText -match "scenario\s*=\s*'mana-readiness'") 'The scenario must match linux-detect-mana-readiness.'
 Assert-True ($sourceText -match '(?m)^\s*unknowns\s*=\s*\(\(\$unknowns') 'The evidence must carry top-level unknowns, as linux-detect-mana-readiness does.'
+Assert-True ($sourceText -match "Test-ManaDriverVersionText -Text \`$MinimumManaDriverVersion") 'MinimumManaDriverVersion must be validated before use.'
+Assert-True ($sourceText -match "mana-driver-version-below-minimum" -and $sourceText -match "mana-driver-version-known-bad") 'Version findings are reported as risk indicators.'
 Assert-True ($helperText -match '(?s)\.Dispose\(\).*\.Dispose\(\)') 'Each reader must be disposed.'
 Write-Host 'PASS: read-only contract (no hive mounts, registry writes or disk changes) and the evidence contract.'

@@ -197,7 +197,7 @@
 	{
 		"id": "win-detect-mana-readiness",
 		"path": "src/windows/win-detect-mana-readiness.ps1",
-		"description": "Read-only check of whether a Windows OS disk is ready for hosts with the Microsoft Azure Network Adapter (MANA). Reports whether the synthetic network driver (netvsc) is present and enabled, which MANA driver packages are in the driver store, and whether any MANA driver service is disabled. Reads hives in memory without mounting them, and brings an offline disk online read-only. Makes no changes. NOTE: use option --run-on-repair."
+		"description": "Read-only check of whether a Windows OS disk is ready for hosts with the Microsoft Azure Network Adapter (MANA). Reports whether the synthetic network driver (netvsc) is present and enabled, which MANA driver packages are in the driver store, whether any MANA driver service is disabled, and the MANA driver version installed on each seen device; MinimumManaDriverVersion=<version> flags an older installed driver as a risk without changing the verdict. Reads hives in memory without mounting them, and brings an offline disk online read-only. Makes no changes. NOTE: use option --run-on-repair."
 	},
 	{
 		"id": "win-fix-mana-driver",
