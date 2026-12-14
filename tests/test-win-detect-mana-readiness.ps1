@@ -355,6 +355,13 @@ $versionCases = @(
     @{ name = 'unreadable installed version is unknown, never compatible'; finding = (New-VersionFinding -Installed ''); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|installed|' }
     @{ name = 'unreadable SYSTEM hive is unknown'; finding = (New-VersionFinding -Packages $stagedNew -HiveRead $false); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|none|' }
     @{ name = 'unreadable driver store with nothing installed is unknown'; finding = (New-VersionFinding -StoreFound $false); min = ''; policy = $emptyPolicy; expect = 'unknown|none|' }
+    # Review W1: a newer bus package must not hide an older Ethernet package.
+    @{ name = 'staged bus newer than staged Ethernet: Ethernet evaluated'; finding = (New-VersionFinding -Packages ([pscustomobject]@{ package = 'mana_bus_vf.inf_a'; driverVer = '01/01/2026,2.1.0.0'; payload = 'complete' }), ([pscustomobject]@{ package = 'manavf.inf_b'; driverVer = '01/01/2025,2.0.0.0'; payload = 'complete' })); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|driver-store|2.0.0.0' }
+    @{ name = 'staged optional RDMA package is not evaluated'; finding = (New-VersionFinding -Packages ([pscustomobject]@{ package = 'manavf.inf_b'; driverVer = '01/01/2026,2.1.0.0'; payload = 'complete' }), ([pscustomobject]@{ package = 'mana_ib_vf.inf_c'; driverVer = '01/01/2024,1.0.0.0'; payload = 'complete' })); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|driver-store|2.1.0.0' }
+    @{ name = 'a staged required family with no readable DriverVer is unknown'; finding = (New-VersionFinding -Packages ([pscustomobject]@{ package = 'mana_bus_vf.inf_a'; driverVer = '01/01/2026'; payload = 'complete' }), ([pscustomobject]@{ package = 'manavf.inf_b'; driverVer = '01/01/2026,2.1.0.0'; payload = 'complete' })); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|driver-store|' }
+    # Review I2: short and four-part versions are the same version.
+    @{ name = 'known-bad written as 2.1 matches installed 2.1.0.0'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = ''; knownBad = @('2.1') }; expect = 'known-bad|installed|2.1.0.0' }
+    @{ name = 'minimum 2.1 against installed 2.1.0.0 is compatible'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = '2.1'; policy = $emptyPolicy; expect = 'compatible|installed|2.1.0.0' }
 )
 ForEach ($case in $versionCases) {
     $status = Get-ManaDriverVersionStatus -Finding $case.finding -MinimumVersion $case.min -Policy $case.policy
@@ -363,7 +370,18 @@ ForEach ($case in $versionCases) {
 $status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Installed '2.0.18.52') -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
 Assert-True ($status.policySource -eq 'operator' -and $status.reason -match 'below the minimum 2\.1\.0\.0') 'An operator minimum is named as the source and in the reason.'
 Assert-Equal '' "$($ManaDriverVersionPolicy.minimumVersion)$(@($ManaDriverVersionPolicy.knownBad) -join '')" 'No version policy is shipped until the SMEs approve one.'
-Write-Host "PASS: $($versionCases.Count + 10) MANA driver version cases (parsing, installed driver key, status against a policy or an operator minimum)."
+# Review I1: an optional RDMA driver is listed but never makes the required drivers outdated.
+$rdmaFinding = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_0003\6&a&0&2'; installedDriver = [pscustomobject]@{ driverVersion = '1.5.0.0' } }
+    ); manaPackages = @(); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $rdmaFinding -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|2.1.0.0' "$($status.status)|$($status.evaluatedVersion)" 'An older optional RDMA driver does not make the Ethernet driver outdated.'
+Assert-Equal 'False,True' (@($status.installed | ForEach-Object { $_.optional }) -join ',') 'The RDMA driver is still listed, marked optional.'
+$rdmaOnly = [pscustomobject]@{ manaDevices = @($rdmaFinding.manaDevices[1]); manaPackages = @([pscustomobject]@{ package = 'manavf.inf_b'; driverVer = '01/01/2025,2.0.0.0'; payload = 'complete' }); driverStoreFound = $true; systemHiveRead = $true }
+Assert-Equal 'outdated|driver-store' "$((Get-ManaDriverVersionStatus -Finding $rdmaOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy).status)|$((Get-ManaDriverVersionStatus -Finding $rdmaOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy).evidenceSource)" 'With only the RDMA driver installed, the staged Ethernet package is evaluated.'
+Assert-Equal '2.1.0.0' "$(ConvertTo-ManaDriverVersion -Text '2.1')" 'A short version is normalized to four parts.'
+Write-Host "PASS: $($versionCases.Count + 15) MANA driver version cases (parsing, installed driver key, status against a policy or an operator minimum)."
 
 # --- A SYSTEM reader that fails to close invalidates what it read ----------------------------------
 $assessRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mana-win-dispose-" + [guid]::NewGuid().ToString('N'))

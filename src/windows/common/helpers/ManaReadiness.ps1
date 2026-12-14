@@ -36,13 +36,14 @@ $ManaDriverVersionPolicy = [pscustomobject]@{
 
 function ConvertTo-ManaDriverVersion {
     # The version in a DriverVersion value ('2.0.18.52') or an INF DriverVer ('01/02/2026,2.0.18.52'), or $null.
+    # Always four parts, missing parts 0, so '2.1' and '2.1.0.0' compare equal.
     Param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $match = [regex]::Match($Text, '(?:^|,)\s*(\d{1,9}(?:\.\d{1,9}){1,3})\s*$')
     if (-not $match.Success) { return $null }
-    $version = $null
-    if ([version]::TryParse($match.Groups[1].Value, [ref]$version)) { return $version }
-    return $null
+    $parts = @($match.Groups[1].Value -split '\.' | ForEach-Object { [int]$_ })
+    while ($parts.Count -lt 4) { $parts += 0 }
+    return [version]::new($parts[0], $parts[1], $parts[2], $parts[3])
 }
 
 function Test-ManaDriverVersionText {
@@ -444,8 +445,11 @@ function Get-OfflineInstalledDriver {
 
 function Get-ManaDriverVersionStatus {
     # Compares the MANA driver versions of one finding with the approved policy, or with $MinimumVersion when the
-    # caller passes one. The installed versions are evaluated when any device has one (the lowest counts); otherwise the
-    # newest usable staged package, which Plug and Play would install when a MANA VF appears. Status:
+    # caller passes one. Only the drivers networking needs are evaluated: the optional RDMA function (mana_ib) is
+    # listed but never counted. When any required device has a driver installed, the lowest installed version
+    # counts. Otherwise the staged packages do: the newest of each driver family (mana_bus_vf, manavf, ...), which Plug
+    # and Play would install when a MANA VF appears, then the lowest across families, so a newer bus package cannot hide
+    # an older Ethernet one. Status:
     #   not-installed  no MANA driver installed or staged
     #   not-evaluated  no minimum and no known-bad versions to compare with
     #   compatible / outdated / known-bad
@@ -455,20 +459,30 @@ function Get-ManaDriverVersionStatus {
     $minimum = $(if ($MinimumVersion) { $MinimumVersion } else { "$($Policy.minimumVersion)" })
     $policySource = $(if ($MinimumVersion) { 'operator' } elseif ($Policy.source) { "$($Policy.source)" } else { 'none' })
     $knownBad = @($Policy.knownBad | Where-Object { $_ } | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$_" } | Where-Object { $_ })
+    $optionalIds = @((Get-ManaFunctionId).nonEthernet.Keys)
+    $optionalFamilies = @('mana_ib_vf')
 
     $installed = @($Finding.manaDevices | Where-Object { $_.installedDriver } | ForEach-Object {
+            $device = $_
             [pscustomobject]@{
-                device       = $_.path
-                version      = $_.installedDriver.driverVersion
-                driverDate   = $_.installedDriver.driverDate
-                infPath      = $_.installedDriver.infPath
-                providerName = $_.installedDriver.providerName
-                readError    = $_.installedDriver.readError
+                device       = $device.path
+                version      = $device.installedDriver.driverVersion
+                driverDate   = $device.installedDriver.driverDate
+                infPath      = $device.installedDriver.infPath
+                providerName = $device.installedDriver.providerName
+                readError    = $device.installedDriver.readError
+                optional     = [bool]@($optionalIds | Where-Object { "$($device.path)".ToUpperInvariant().StartsWith("$($_.ToUpperInvariant())\") -or "$($device.path)".ToUpperInvariant().StartsWith("$($_.ToUpperInvariant())&") }).Count
             }
         })
+    $required = @($installed | Where-Object { -not $_.optional })
     $staged = @(Get-ManaUsablePackage -Packages @($Finding.manaPackages) | ForEach-Object {
-            [pscustomobject]@{ package = $_.package; version = (ConvertTo-ManaDriverVersion -Text "$($_.driverVer)") }
+            [pscustomobject]@{
+                package = $_.package
+                family  = ("$($_.package)" -replace '\.inf(_.*)?$', '').ToLowerInvariant()
+                version = (ConvertTo-ManaDriverVersion -Text "$($_.driverVer)")
+            }
         })
+    $stagedRequired = @($staged | Where-Object { $optionalFamilies -notcontains $_.family })
     $stagedVersions = @($staged | Where-Object { $_.version } | ForEach-Object { $_.version } | Sort-Object -Descending -Unique)
 
     $result = [ordered]@{
@@ -485,16 +499,20 @@ function Get-ManaDriverVersionStatus {
     if ($minimum -and -not (Test-ManaDriverVersionText -Text $minimum)) { $result.reason = "the minimum version '$minimum' is not a version"; return $result }
     if (-not $Finding.systemHiveRead) { $result.reason = 'the SYSTEM hive could not be read'; return $result }
 
-    if ($installed.Count) {
+    if ($required.Count) {
         $result.evidenceSource = 'installed'
-        $unreadable = @($installed | Where-Object { -not (ConvertTo-ManaDriverVersion -Text "$($_.version)") })
+        $unreadable = @($required | Where-Object { -not (ConvertTo-ManaDriverVersion -Text "$($_.version)") })
         if ($unreadable.Count) { $result.reason = "no readable DriverVersion for $(@($unreadable | ForEach-Object { $_.device }) -join ', ')"; return $result }
-        $versions = @($installed | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$($_.version)" })
+        $versions = @($required | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$($_.version)" })
     }
-    elseif ($staged.Count) {
+    elseif ($stagedRequired.Count) {
         $result.evidenceSource = 'driver-store'
-        if (-not $stagedVersions.Count) { $result.reason = 'no staged MANA package has a readable DriverVer'; return $result }
-        $versions = @($stagedVersions[0])
+        $versions = @()
+        ForEach ($family in @($stagedRequired | Group-Object family)) {
+            $newest = @($family.Group | Where-Object { $_.version } | ForEach-Object { $_.version } | Sort-Object -Descending)
+            if (-not $newest.Count) { $result.reason = "no staged $($family.Name) package has a readable DriverVer"; return $result }
+            $versions += $newest[0]
+        }
     }
     elseif (-not $Finding.driverStoreFound) { $result.reason = 'the driver store could not be read'; return $result }
     else { $result.status = 'not-installed'; return $result }

@@ -27,7 +27,9 @@
 #
 #   Also reports the MANA driver version: the one installed on each MANA device Windows has seen (from the
 #   device's driver key under Control\Class) and the versions staged in the driver store. The lowest installed
-#   version, or else the newest staged one, is compared with the approved version policy, which is empty until
+#   version of the drivers networking needs (the VF bus and Ethernet drivers; the optional RDMA driver is listed but
+#   not counted), or else the lowest of the newest staged package of each driver family, is compared with the
+#   approved version policy, which is empty until
 #   agreed with the MANA and Networking SMEs, or with MinimumManaDriverVersion when given. The result is
 #   guest[].manaDriverVersion.status: not-installed, not-evaluated, compatible, outdated, known-bad or unknown. An
 #   outdated, known-bad or unknown version is a risk indicator only; it never changes the verdict.
