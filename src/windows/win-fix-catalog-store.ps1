@@ -77,8 +77,8 @@
 #   invalidated. This script never overwrites a catalog that opens correctly: a name that already
 #   exists with identical content is skipped, and a name that exists with different content is
 #   placed alongside it under a suffixed name instead of replacing it, because discarding a
-#   catalog can only ever reduce coverage. The only files it replaces are ones that cannot be
-#   opened at all - a zero-length or truncated .cat publishes nothing and can only be an
+#   catalog can only ever reduce coverage. The only files it replaces are ones that are empty or
+#   cannot be opened - a zero-length or truncated .cat publishes nothing and can only be an
 #   improvement to replace - and only when the source holds a copy under the same name.
 #
 #   The widening is bounded. The default source is the payload this installation was serviced
@@ -89,8 +89,8 @@
 #
 #   Before the first write, every catalog about to be replaced is copied to
 #   <windows>\Temp\win-fix-catalog-store\<timestamp>, together with manifest.csv listing every
-#   file that is added, replaced or placed alongside. Undoing the repair is deleting the added
-#   files listed there and copying the backed-up ones back. Ownership of the store folder is taken
+#   file planned for addition, replacement or placement alongside. To undo the repair, delete only
+#   files confirmed to have been created by the run and copy the backed-up ones back. Ownership of the store folder is taken
 #   only if a plain copy is refused, and its original descriptor is put back and verified.
 #
 #   DETECTION, AND WHY A HEALTHY DISK IS LEFT ALONE
@@ -455,7 +455,7 @@ function Get-ReferenceSampleFile {
 function New-CatalogIndex {
     <#
     .SYNOPSIS
-        Indexing a folder of catalogs, and reporting which of them could not be opened.
+        Indexing a folder of catalogs, and reporting which are empty or could not be opened.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -465,15 +465,23 @@ function New-CatalogIndex {
         Index = $null; Opened = 0; Members = 0; Unopenable = @(); Error = ''
     }
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $result }
-    $result.Exists = $true
-
-    $files = @(Get-ChildItem -LiteralPath $Path -Filter '*.cat' -File -ErrorAction SilentlyContinue)
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Container -ErrorAction Stop)) { return $result }
+        $result.Exists = $true
+        $files = @(Get-ChildItem -LiteralPath $Path -Filter '*.cat' -File -Force -ErrorAction Stop)
+    }
+    catch {
+        $result.Error = "Cannot enumerate catalogs at ${Path}: $($_.Exception.Message)"
+        return $result
+    }
     $result.Files = $files
     $result.FileCount = $files.Count
     if ($files.Count -eq 0) { return $result }
     $result.TotalBytes = ($files | Measure-Object -Property Length -Sum).Sum
 
+    # WinTrust can return a valid handle for a zero-byte catalog even with CRYPTCAT_OPEN_EXISTING.
+    $result.Unopenable = @($files | Where-Object Length -eq 0 | ForEach-Object FullName)
+    $nonEmptyPaths = @($files | Where-Object Length -gt 0 | ForEach-Object FullName)
     if (-not (Initialize-CatalogNativeType)) {
         $result.Error = 'the wintrust catalog APIs are unavailable on this rescue VM'
         return $result
@@ -481,11 +489,12 @@ function New-CatalogIndex {
 
     $stats = [int[]]@(0, 0, 0)
     try {
-        $result.Index = [OfflineRepair.CatalogNative]::BuildIndex([string[]]($files.FullName), $stats)
+        $result.Index = [OfflineRepair.CatalogNative]::BuildIndex([string[]]$nonEmptyPaths, $stats)
         $result.Opened = $stats[0]
         $result.Members = $stats[1]
         if ($stats[2] -gt 0) {
-            Add-OfflineRepairLog -Level Warning -Message "$($stats[2]) catalog(s) in $Path opened but their member list could not be read to the end, so the hashes after the failure point are not indexed."
+            $result.Error = "The member lists of $($stats[2]) catalog(s) in $Path could not be read to the end."
+            return $result
         }
     }
     catch {
@@ -493,10 +502,10 @@ function New-CatalogIndex {
         return $result
     }
 
-    if ($result.Opened -lt $files.Count) {
-        try { $result.Unopenable = @([OfflineRepair.CatalogNative]::GetUnopenable([string[]]($files.FullName))) }
+    if ($result.Opened -lt $nonEmptyPaths.Count) {
+        try { $result.Unopenable += @([OfflineRepair.CatalogNative]::GetUnopenable([string[]]$nonEmptyPaths)) }
         catch {
-            Add-OfflineRepairLog -Level Info -Message "$($files.Count - $result.Opened) catalog(s) in $Path did not open, but the individual files could not be identified ($($_.Exception.Message))."
+            $result.Error = "$($nonEmptyPaths.Count - $result.Opened) catalog(s) in $Path did not open, but the individual files could not be identified ($($_.Exception.Message))."
         }
     }
 
@@ -696,6 +705,13 @@ function Get-AllFinding {
     # @($null) has one element, so a null list is emptied explicitly.
     $Unresolved = @($Unresolved | Where-Object { $null -ne $_ })
 
+    if ($Store.Error) {
+        [void]$findings.Add((New-Finding -Cause 'StoreUnreadable' -Item $Store.Path `
+                    -Message "The catalog store could not be indexed ($($Store.Error)), so it cannot be assessed." `
+                    -Repairable $false))
+        return @($findings)
+    }
+
     if (-not $Store.Exists) {
         [void]$findings.Add((New-Finding -Cause 'StoreMissing' -Item $Store.Path `
                     -Message "The catalog store $($Store.Path) does not exist. Boot code integrity has nothing to verify catalog-signed drivers against." `
@@ -707,13 +723,6 @@ function Get-AllFinding {
         [void]$findings.Add((New-Finding -Cause 'StoreEmpty' -Item $Store.Path `
                     -Message "The catalog store holds no .cat files at all. Every catalog-signed driver on this machine is unverifiable." `
                     -Repairable $SourceUsable))
-        return @($findings)
-    }
-
-    if ($Store.Error) {
-        [void]$findings.Add((New-Finding -Cause 'StoreUnreadable' -Item $Store.Path `
-                    -Message "The catalog store could not be indexed ($($Store.Error)), so it cannot be assessed." `
-                    -Repairable $false))
         return @($findings)
     }
 
@@ -761,14 +770,14 @@ function Get-AllFinding {
     if ($replaceable.Count -gt 0) {
         $sample = @($replaceable | Select-Object -First 5 | ForEach-Object { Split-Path $_ -Leaf })
         [void]$findings.Add((New-Finding -Cause 'CatalogUnopenable' -Item $Store.Path `
-                    -Message "$($replaceable.Count) catalog file(s) in the store cannot be opened by wintrust and publish no hashes at all - truncated or zero-length. The repair source holds a valid copy of each under the same name. Example(s): $($sample -join ', ')" `
+                    -Message "$($replaceable.Count) catalog file(s) in the store are empty or cannot be opened by WinTrust. The repair source holds a usable copy of each under the same name. Example(s): $($sample -join ', ')" `
                     -Repairable $true -Data @($replaceable)))
     }
 
     if ($noSource.Count -gt 0) {
         $sample = @($noSource | Select-Object -First 5 | ForEach-Object { Split-Path $_ -Leaf })
         [void]$findings.Add((New-Finding -Cause 'CatalogUnopenableNoSource' -Item $Store.Path `
-                    -Message "$($noSource.Count) catalog file(s) in the store cannot be opened by wintrust and no usable repair source holds a valid copy under the same name, so this script will not replace them. Restore them from a backup of this disk, or rerun with donorPath set to a machine at the same build AND patch level that holds them. Example(s): $($sample -join ', ')" `
+                    -Message "$($noSource.Count) catalog file(s) in the store are empty or cannot be opened by WinTrust, and no usable repair source holds them under the same name, so this script will not replace them. Restore them from a backup of this disk, or rerun with donorPath set to a machine at the same build AND patch level that holds them. Example(s): $($sample -join ', ')" `
                     -Repairable $false -Data @($noSource)))
     }
 
@@ -802,6 +811,18 @@ function Resolve-DonorStorePath {
     return $null
 }
 
+function Copy-CatalogMergeItem {
+    param($Item)
+
+    if ($Item.Kind -eq 'Replaced') {
+        Copy-Item -LiteralPath $Item.Source -Destination $Item.Target -Force -ErrorAction Stop
+    }
+    else {
+        # An additive write must not overwrite even if a target appears after planning.
+        [IO.File]::Copy($Item.Source, $Item.Target, $false)
+    }
+}
+
 function Invoke-CatalogMerge {
     <#
     .SYNOPSIS
@@ -809,8 +830,8 @@ function Invoke-CatalogMerge {
 
     .DESCRIPTION
         Never overwrites a catalog that opens. Identical content is skipped, different content with
-        the same name is placed alongside under a suffixed name, and only a file that wintrust
-        cannot open at all is replaced. With -ReplaceOnly nothing is added: only the unopenable
+        the same name is placed alongside under a suffixed name, and only a file that is empty
+        or cannot be opened is replaced. With -ReplaceOnly nothing is added: only the unusable
         files are replaced, which keeps a repair of that fault alone from widening the store.
 
         Before the first write every file about to be replaced is copied to BackupPath, and
@@ -838,8 +859,14 @@ function Invoke-CatalogMerge {
     }
 
     $existing = @{}
-    foreach ($file in @(Get-ChildItem -LiteralPath $StorePath -Filter '*.cat' -File -ErrorAction SilentlyContinue)) {
-        $existing[$file.Name] = $file
+    try {
+        $entries = @(Get-ChildItem -LiteralPath $StorePath -Force -ErrorAction Stop)
+        foreach ($file in $entries) { $existing[$file.Name] = $file }
+    }
+    catch {
+        $outcome.Aborted = $true
+        $outcome.Errors += "Could not list $StorePath to plan the merge: $($_.Exception.Message)"
+        return $outcome
     }
     $badNames = @{}
     foreach ($bad in @($Unopenable)) { $badNames[(Split-Path $bad -Leaf)] = $true }
@@ -852,6 +879,13 @@ function Invoke-CatalogMerge {
             continue
         }
 
+        $current = $existing[$source.Name]
+        if ($current.PSIsContainer) {
+            $outcome.Aborted = $true
+            $outcome.Errors += "A directory occupies the catalog target $($current.FullName)."
+            return $outcome
+        }
+
         # Present but broken: replacing it can only be an improvement.
         if ($badNames.ContainsKey($source.Name)) {
             [void]$plan.Add([PSCustomObject]@{ Kind = 'Replaced'; Target = (Join-Path $StorePath $source.Name); Source = $source.FullName; Backup = (Join-Path $BackupPath $source.Name) })
@@ -859,7 +893,6 @@ function Invoke-CatalogMerge {
         }
         if ($ReplaceOnly) { continue }
 
-        $current = $existing[$source.Name]
         if ($current.Length -eq $source.Length -and
             (Get-FileHash -LiteralPath $current.FullName -Algorithm SHA256).Hash -eq
             (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash) {
@@ -899,7 +932,7 @@ function Invoke-CatalogMerge {
     }
 
     $replacedCount = @($plan | Where-Object { $_.Kind -eq 'Replaced' }).Count
-    Add-OfflineRepairLog -Level Info -Message "Backed up $replacedCount catalog(s) about to be replaced and wrote the list of all $($plan.Count) planned write(s) to $($outcome.ManifestPath). To undo: delete every Added and SideBySide target listed there and copy each Backup file back over its Target."
+    Add-OfflineRepairLog -Level Info -Message "Backed up $replacedCount catalog(s) about to be replaced and wrote the list of all $($plan.Count) planned write(s) to $($outcome.ManifestPath). To undo: delete only Added and SideBySide targets confirmed to have been created by this run, and copy each Backup file back over its Target."
     Add-OfflineRepairLog -Level Info -Message "Merging $($plan.Count) catalog(s) into $StorePath."
 
     $storeSddl = $null
@@ -911,7 +944,7 @@ function Invoke-CatalogMerge {
             $copied = $false
             $reason = ''
             try {
-                Copy-Item -LiteralPath $item.Source -Destination $item.Target -Force -ErrorAction Stop
+                Copy-CatalogMergeItem -Item $item
                 $copied = $true
             }
             catch {
@@ -924,16 +957,17 @@ function Invoke-CatalogMerge {
                 $storeSddl = Grant-OfflinePathAccess -Path $StorePath -CapturedBinary ([ref]$storeBinary)
                 if ($storeSddl) {
                     try {
-                        Copy-Item -LiteralPath $item.Source -Destination $item.Target -Force -ErrorAction Stop
+                        Copy-CatalogMergeItem -Item $item
                         $copied = $true
                     }
                     catch { $reason = $_.Exception.Message }
                 }
             }
 
-            if (-not $copied) {
+            if (-not $copied -and $item.Kind -eq 'Replaced') {
                 # The per-file protected copy takes and hands back ownership of the individual file
-                # when the folder grant was not enough or could not be taken.
+                # when the folder grant was not enough or could not be taken. An additive write
+                # must not use this overwriting fallback.
                 $fallback = Copy-OfflineProtectedFile -Source $item.Source -Destination $item.Target
                 if ($fallback.Copied) { $copied = $true }
                 else { $reason = $fallback.Reason }
@@ -957,13 +991,16 @@ function Invoke-CatalogMerge {
         }
     }
     finally {
-        if ($storeSddl) {
+        if ($storeBinary -or $storeSddl) {
             $outcome.AclRestored = [bool](Restore-OfflinePathSecurity -Path $StorePath -Sddl $storeSddl -BinaryDescriptor $storeBinary)
             if ($outcome.AclRestored) {
                 Add-OfflineRepairLog -Level Info -Message "The original security descriptor of $StorePath was restored and verified."
             }
             else {
-                Add-OfflineRepairLog -Level Error -Message "The original security descriptor of $StorePath could not be restored. Its original SDDL was: $storeSddl"
+                $original = if ($storeSddl) { $storeSddl } else {
+                    [System.Security.AccessControl.RawSecurityDescriptor]::new($storeBinary, 0).GetSddlForm('All')
+                }
+                Add-OfflineRepairLog -Level Error -Message "The original security descriptor of $StorePath could not be restored. Its original SDDL was: $original"
             }
         }
         if ($fileAclLost) { $outcome.AclRestored = $false }
@@ -1009,6 +1046,11 @@ try {
 
         $store = New-CatalogIndex -Path $storePath
         Write-OfflineRepairLog | Tee-Object -FilePath $logFile -Append
+        if ($store.Error) {
+            Log-Error "The catalog store could not be assessed: $($store.Error). No changes were made." | Tee-Object -FilePath $logFile -Append
+            $status = $STATUS_ERROR
+            break Main
+        }
         if ($store.Exists) {
             Log-Info ("Store contents: {0:N0} catalog file(s), {1:N1} MB, {2:N0} opened, {3:N0} published hashes." -f `
                     $store.FileCount, ($store.TotalBytes / 1MB), $store.Opened, $(if ($store.Index) { $store.Index.Count } else { 0 })) | Tee-Object -FilePath $logFile -Append
@@ -1049,7 +1091,7 @@ try {
         $sourceFiles = @()
         $sourceNames = @{}
 
-        if ($source -and $source.FileCount -gt 0 -and $source.Index) {
+        if ($source -and -not $source.Error -and $source.FileCount -gt 0 -and $source.Index) {
             $sourceBad = @{}
             foreach ($bad in @($source.Unopenable)) { $sourceBad[$bad] = $true }
             $sourceFiles = @($source.Files | Where-Object { -not $sourceBad.ContainsKey($_.FullName) })
@@ -1099,8 +1141,6 @@ try {
         $findings = @(Get-AllFinding -Store $store -Coverage $coverage -Unresolved $unresolved -SourceUsable $sourceUsable -SourceNames $sourceNames)
 
         $repairable = @($findings | Where-Object { $_.Repairable })
-        $unrepairable = @($findings | Where-Object { -not $_.Repairable })
-
         if ($findings.Count -eq 0) {
             Log-Output "No catalog store fault was found. The store resolves $($coverage.Resolved) of $($coverage.Present) inbox reference binaries, and none of the $($drivers.Count) boot-start drivers examined depends on a hash it lacks. No changes were made." | Tee-Object -FilePath $logFile -Append
             Log-Output "Detail log: $logFile" | Tee-Object -FilePath $logFile -Append
@@ -1148,7 +1188,7 @@ try {
         Write-OfflineRepairLog | Tee-Object -FilePath $logFile -Append
 
         if ($merge.Aborted) {
-            Log-Error "The backup could not be written, so the store was not changed: $(@($merge.Errors) -join '; ')" | Tee-Object -FilePath $logFile -Append
+            Log-Error "The merge was aborted before the store was changed: $(@($merge.Errors) -join '; ')" | Tee-Object -FilePath $logFile -Append
             Log-Output "Detail log: $logFile" | Tee-Object -FilePath $logFile -Append
             $status = $STATUS_ERROR
             break Main
@@ -1165,6 +1205,13 @@ try {
         # Verify against freshly read state rather than trusting the writes above.
         $storeAfter = New-CatalogIndex -Path $storePath
         Write-OfflineRepairLog | Tee-Object -FilePath $logFile -Append
+        if ($storeAfter.Error -or -not $storeAfter.Index -or $storeAfter.Index.Count -eq 0) {
+            $why = if ($storeAfter.Error) { $storeAfter.Error } else { 'the rebuilt store did not yield any catalog hashes' }
+            Log-Error "The repair could not be verified: $why. Do not restore the disk until the store can be checked." | Tee-Object -FilePath $logFile -Append
+            Log-Output "Backup and manifest: $($merge.ManifestPath). Detail log: $logFile" | Tee-Object -FilePath $logFile -Append
+            $status = $STATUS_ERROR
+            break Main
+        }
         $coverageAfter = Get-StoreCoverage -CatalogIndex $storeAfter -WindowsPath $windowsPath
         $unresolvedAfter = @(Get-UnresolvedBootDriver -Drivers $drivers -CatalogIndex $storeAfter)
 
@@ -1174,16 +1221,19 @@ try {
 
         $remaining = @(Get-AllFinding -Store $storeAfter -Coverage $coverageAfter -Unresolved $unresolvedAfter -SourceUsable $sourceUsable -SourceNames $sourceNames)
         $stillRepairable = @($remaining | Where-Object { $_.Repairable })
-
-        $repairedCount = $repairable.Count - $stillRepairable.Count
-        if ($repairedCount -lt 0) { $repairedCount = 0 }
+        $manualRemaining = @($remaining | Where-Object { -not $_.Repairable })
+        $remainingCauses = @($remaining | ForEach-Object Cause)
+        $repairedCount = @($repairable | Where-Object { $_.Cause -notin $remainingCauses }).Count
 
         foreach ($finding in $stillRepairable) {
             Log-Warning "STILL PRESENT [$($finding.Cause)] $($finding.Message)" | Tee-Object -FilePath $logFile -Append
         }
+        foreach ($finding in $manualRemaining) {
+            Log-Output "  [MANUAL] $($finding.Message)" | Tee-Object -FilePath $logFile -Append
+        }
 
         $summary = "Repaired $repairedCount of $($repairable.Count) issue(s) that could be repaired."
-        if ($unrepairable.Count -gt 0) { $summary += " $($unrepairable.Count) issue(s) need a decision and were only reported." }
+        if ($manualRemaining.Count -gt 0) { $summary += " $($manualRemaining.Count) issue(s) still need a manual decision." }
 
         if ($merge.AclRestored -eq $false) {
             Log-Error "$summary A security descriptor taken to write into the catalog store could not be restored; the detail log names it and, for the store folder, its original SDDL." | Tee-Object -FilePath $logFile -Append
@@ -1200,10 +1250,12 @@ try {
         }
 
         Log-Output $summary | Tee-Object -FilePath $logFile -Append
-        foreach ($finding in $unrepairable) {
-            Log-Output "  [MANUAL] $($finding.Message)" | Tee-Object -FilePath $logFile -Append
+        if ($manualRemaining.Count -eq 0) {
+            Log-Output "No catalog store findings remain. Run 'az vm repair restore' to swap the repaired disk back to the original VM, then verify it boots." | Tee-Object -FilePath $logFile -Append
         }
-        Log-Output "Run 'az vm repair restore' to swap the repaired disk back to the original VM. Boot code integrity can resolve this machine's catalog-signed drivers again, so the 0xC0000428 load failure and the 0x5A bugcheck it caused do not recur." | Tee-Object -FilePath $logFile -Append
+        else {
+            Log-Warning 'The catalog store still has manual findings. Review them before restoring the disk.' | Tee-Object -FilePath $logFile -Append
+        }
         Log-Output "Detail log: $logFile" | Tee-Object -FilePath $logFile -Append
         $status = $STATUS_SUCCESS
     } while ($false)
