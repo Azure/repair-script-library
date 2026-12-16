@@ -29,7 +29,7 @@ ForEach ($path in $sourceScript, $helperPath) {
     Assert-True ($parseErrors.Count -eq 0) "$path must parse cleanly: $($parseErrors | Out-String)"
 }
 . $helperPath
-ForEach ($name in 'Get-InfDriverFact', 'Get-OfflineDriverPackage', 'Resolve-ManaServiceBinaryPath', 'Get-OfflineServiceState', 'Get-ManaDriveAssessment', 'Get-OverallVerdict', 'Get-ManaOfflineAssessment') {
+ForEach ($name in 'Get-InfDriverFact', 'Get-OfflineDriverPackage', 'Resolve-ManaServiceBinaryPath', 'Get-OfflineServiceState', 'Get-ManaDriveAssessment', 'Get-OverallVerdict', 'Get-ManaOfflineAssessment', 'ConvertTo-ManaDriverVersion', 'Get-OfflineInstalledDriver', 'Get-ManaDriverVersionStatus') {
     Assert-True ([bool](Get-Command $name -ErrorAction SilentlyContinue)) "ManaReadiness.ps1 must define $name."
 }
 # The helper is also dot-sourced by win-fix-mana-driver next to Use-OfflineRegistryHive.ps1; a shared name would
@@ -311,6 +311,154 @@ Assert-Equal 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00,PCI\VEN_1414&DEV_00BA&REV_00
 Assert-Equal 0 @($devices[1].hardwareIds).Count 'A device without ID values has no IDs, so matching falls back to its instance ID.'
 Write-Host "PASS: $($deviceCases.Count + 4) MANA device-instance cases and offline device enumeration with HardwareID/CompatibleIDs."
 
+# --- MANA driver version (ADO 41141289) ------------------------------------------------------------
+Assert-Equal '2.0.18.52' "$(ConvertTo-ManaDriverVersion -Text '2.0.18.52')" 'A DriverVersion value parses.'
+Assert-Equal '2.0.18.52' "$(ConvertTo-ManaDriverVersion -Text '01/02/2026,2.0.18.52')" 'An INF DriverVer parses to its version part.'
+Assert-True ($null -eq (ConvertTo-ManaDriverVersion -Text '01/02/2026')) 'A DriverVer without a version is not a version.'
+Assert-True ($null -eq (ConvertTo-ManaDriverVersion -Text '2.0.x')) 'Text that is not a version is not parsed.'
+Assert-True ((Test-ManaDriverVersionText -Text '2.0.18.52') -and -not (Test-ManaDriverVersionText -Text '2.0.18.52;calc') -and -not (Test-ManaDriverVersionText -Text '')) 'Only dotted numbers are accepted as a minimum.'
+
+$netClass = '{4d36e972-e325-11ce-bfc1-08002be10318}\0001'
+$classReader = [pscustomobject]@{ Values = @{
+        "ControlSet001\Control\Class\$netClass|DriverVersion" = '2.0.18.52'
+        "ControlSet001\Control\Class\$netClass|DriverDate"    = '1-2-2026'
+        "ControlSet001\Control\Class\$netClass|InfPath"       = 'oem12.inf'
+        "ControlSet001\Control\Class\$netClass|ProviderName"  = 'Microsoft'
+    } }
+$classReader | Add-Member ScriptMethod ReadString { Param($key, $name) $this.Values["$key|$name"] }
+$installedDriver = Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey $netClass
+Assert-Equal '2.0.18.52|oem12.inf|Microsoft' "$($installedDriver.driverVersion)|$($installedDriver.infPath)|$($installedDriver.providerName)" 'The installed driver is read from the device''s Control\Class key.'
+Assert-True ((Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey '{4d36e972-e325-11ce-bfc1-08002be10318}\0002').readError -match 'no DriverVersion or InfPath') 'A Driver value naming a key with no version or INF is a read error, never skipped as not installed.'
+Assert-True ($null -eq (Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey '')) 'A device without a Driver value has no installed driver.'
+Assert-True ((Get-OfflineInstalledDriver -Reader $classReader -ControlSet 'ControlSet001' -DriverKey '..\..\Services\x').readError -match 'not a Control\\Class key') 'A Driver value of another shape is not followed.'
+
+function New-VersionFinding {
+    Param([object[]]$Installed = @(), [object[]]$Packages = @(), [bool]$StoreFound = $true, [bool]$HiveRead = $true)
+    $devices = @(for ($i = 0; $i -lt $Installed.Count; $i++) {
+            [pscustomobject]@{ path = "MANA_BUS\VEN_1414&ROLE_004C\$i"; installedDriver = $(if ($null -eq $Installed[$i]) { $null } else { [pscustomobject]@{ driverVersion = $Installed[$i]; driverDate = $null; infPath = 'oem1.inf'; providerName = 'Microsoft'; readError = $null } }) }
+        })
+    return [pscustomobject]@{ manaDevices = $devices; manaPackages = $Packages; driverStoreFound = $StoreFound; systemHiveRead = $HiveRead }
+}
+$emptyPolicy = [pscustomobject]@{ source = ''; minimumVersion = ''; knownBad = @() }
+function New-StagedPackage {
+    # A staged package for one MANA function, with the class and hardware ID its INF declares.
+    Param([string]$Function, [string]$DriverVer, [string]$Package, [string]$Payload = 'complete', [string]$Class, [string[]]$HardwareIds)
+    $facts = @{ bus = @('System', 'PCI\VEN_1414&DEV_00BA&REV_00'); ethernet = @('Net', 'MANA_BUS\VEN_1414&ROLE_004C'); rdma = @('RDMA', 'MANA_BUS\VEN_1414&ROLE_0003') }[$Function]
+    return [pscustomobject]@{ package = $Package; driverVer = $DriverVer; payload = $Payload; class = $(if ($Class) { $Class } else { $facts[0] }); hardwareIds = $(if ($HardwareIds) { $HardwareIds } else { @($facts[1]) }) }
+}
+$stagedNew = New-StagedPackage ethernet '05/01/2026,2.1.0.10' 'manavf.inf_new'
+$stagedOld = New-StagedPackage ethernet '01/02/2025,2.0.10.1' 'manavf.inf_old'
+$stagedBroken = New-StagedPackage ethernet '06/01/2026,9.9.9.9' 'manavf.inf_broken' -Payload 'incomplete'
+$versionCases = @(
+    @{ name = 'shipped policy is empty: installed version not evaluated'; finding = (New-VersionFinding -Installed '2.0.18.52'); min = ''; policy = $ManaDriverVersionPolicy; expect = 'not-evaluated|installed|2.0.18.52' }
+    @{ name = 'no driver installed or staged'; finding = (New-VersionFinding); min = ''; policy = $emptyPolicy; expect = 'not-installed|none|' }
+    @{ name = 'lowest installed version below the operator minimum'; finding = (New-VersionFinding -Installed '2.0.18.52', '2.1.0.10'); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|installed|2.0.18.52' }
+    @{ name = 'installed version at the minimum'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|installed|2.1.0.0' }
+    @{ name = 'nothing installed: newest usable staged package evaluated, incomplete package ignored'; finding = (New-VersionFinding -Packages $stagedOld, $stagedNew, $stagedBroken); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|driver-store|2.1.0.10' }
+    @{ name = 'a device not yet bound does not count as installed'; finding = (New-VersionFinding -Installed @($null) -Packages $stagedOld); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|driver-store|2.0.10.1' }
+    @{ name = 'known-bad version from the policy'; finding = (New-VersionFinding -Installed '2.0.18.52'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = ''; knownBad = @('2.0.18.52') }; expect = 'known-bad|installed|2.0.18.52' }
+    @{ name = 'policy minimum, no operator minimum'; finding = (New-VersionFinding -Installed '2.0.18.52'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = '2.1.0.0'; knownBad = @() }; expect = 'outdated|installed|2.0.18.52' }
+    @{ name = 'unreadable installed version is unknown, never compatible'; finding = (New-VersionFinding -Installed ''); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|installed|' }
+    @{ name = 'unreadable SYSTEM hive is unknown'; finding = (New-VersionFinding -Packages $stagedNew -HiveRead $false); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|none|' }
+    @{ name = 'unreadable driver store with nothing installed is unknown'; finding = (New-VersionFinding -StoreFound $false); min = ''; policy = $emptyPolicy; expect = 'unknown|none|' }
+    # Review W1: a newer bus package must not hide an older Ethernet package.
+    @{ name = 'staged bus newer than staged Ethernet: Ethernet evaluated'; finding = (New-VersionFinding -Packages (New-StagedPackage bus '01/01/2026,2.1.0.0' 'mana_bus_vf.inf_a'), (New-StagedPackage ethernet '01/01/2025,2.0.0.0' 'manavf.inf_b')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|driver-store|2.0.0.0' }
+    @{ name = 'staged optional RDMA package is not evaluated'; finding = (New-VersionFinding -Packages (New-StagedPackage ethernet '01/01/2026,2.1.0.0' 'manavf.inf_b'), (New-StagedPackage rdma '01/01/2024,1.0.0.0' 'mana_ib_vf.inf_c')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|driver-store|2.1.0.0' }
+    @{ name = 'a staged required function with no readable DriverVer is unknown'; finding = (New-VersionFinding -Packages (New-StagedPackage bus '01/01/2026' 'mana_bus_vf.inf_a'), (New-StagedPackage ethernet '01/01/2026,2.1.0.0' 'manavf.inf_b')); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|driver-store|' }
+    # Copilot review: an unreadable candidate cannot be ruled out as the newest package for its function.
+    @{ name = 'an unreadable staged package beside a readable one for the same function is unknown'; finding = (New-VersionFinding -Packages (New-StagedPackage ethernet '01/01/2026,2.1.0.10' 'manavf.inf_a'), (New-StagedPackage ethernet '02/01/2026' 'manavf.inf_b')); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|driver-store|' }
+    # Copilot review: a newer Ethernet package must not hide an older bus package.
+    @{ name = 'staged Ethernet newer than staged bus: bus evaluated'; finding = (New-VersionFinding -Packages (New-StagedPackage bus '01/02/2025,2.0.10.1' 'mana_bus_vf.inf_a'), (New-StagedPackage ethernet '05/01/2026,2.1.0.10' 'manavf.inf_b')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|driver-store|2.0.10.1' }
+    @{ name = 'a non-Net package listing the Ethernet ID is not the Ethernet driver'; finding = (New-VersionFinding -Packages (New-StagedPackage ethernet '01/01/2020,1.0.0.0' 'manavf.inf_old' -Class 'System'), (New-StagedPackage ethernet '01/01/2026,2.1.0.0' 'manavf.inf_b')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|driver-store|2.1.0.0' }
+    @{ name = 'only the optional RDMA package staged'; finding = (New-VersionFinding -Packages (New-StagedPackage rdma '01/01/2026,2.1.0.0' 'mana_ib_vf.inf_c')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'not-installed|none|' }
+    # Copilot review: a known-bad-only policy was checked, so no match is compatible, not not-evaluated.
+    @{ name = 'known-bad-only policy without a match is compatible'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = ''; knownBad = @('2.0.18.52') }; expect = 'compatible|installed|2.1.0.0' }
+    # PR review: Plug and Play prefers the newest DriverVer date among equally ranked packages, then the version.
+    @{ name = 'newer date wins over higher version for identical IDs'; finding = (New-VersionFinding -Packages (New-StagedPackage ethernet '06/01/2026,2.0.0.0' 'manavf.inf_a'), (New-StagedPackage ethernet '05/01/2026,2.1.0.0' 'manavf.inf_b')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'outdated|driver-store|2.0.0.0' }
+    @{ name = 'same date: higher version wins'; finding = (New-VersionFinding -Packages (New-StagedPackage ethernet '05/01/2026,2.0.0.0' 'manavf.inf_a'), (New-StagedPackage ethernet '05/01/2026,2.1.0.0' 'manavf.inf_b')); min = '2.1.0.0'; policy = $emptyPolicy; expect = 'compatible|driver-store|2.1.0.0' }
+    @{ name = 'tied packages with an unreadable date are unknown'; finding = (New-VersionFinding -Packages (New-StagedPackage ethernet '2.0.0.0' 'manavf.inf_a'), (New-StagedPackage ethernet '05/01/2026,2.1.0.0' 'manavf.inf_b')); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|driver-store|' }
+    @{ name = 'no device seen, packages with different IDs and versions are unknown'; finding = (New-VersionFinding -Packages (New-StagedPackage bus '01/01/2025,2.0.0.0' 'mana_bus_vf.inf_a'), (New-StagedPackage bus '01/01/2026,3.0.0.0' 'mana_bus_vf.inf_b' -HardwareIds 'PCI\VEN_1414&DEV_00BA&REV_01')); min = '2.0.0.0'; policy = $emptyPolicy; expect = 'unknown|driver-store|' }
+    # Review I2: short and four-part versions are the same version.
+    @{ name = 'known-bad written as 2.1 matches installed 2.1.0.0'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = ''; policy = [pscustomobject]@{ source = 'test'; minimumVersion = ''; knownBad = @('2.1') }; expect = 'known-bad|installed|2.1.0.0' }
+    @{ name = 'minimum 2.1 against installed 2.1.0.0 is compatible'; finding = (New-VersionFinding -Installed '2.1.0.0'); min = '2.1'; policy = $emptyPolicy; expect = 'compatible|installed|2.1.0.0' }
+)
+ForEach ($case in $versionCases) {
+    $status = Get-ManaDriverVersionStatus -Finding $case.finding -MinimumVersion $case.min -Policy $case.policy
+    Assert-Equal $case.expect "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" "Driver version: $($case.name)."
+}
+$status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Installed '2.0.18.52') -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-True ($status.policySource -eq 'operator' -and $status.reason -match 'below the minimum 2\.1\.0\.0') 'An operator minimum is named as the source and in the reason.'
+Assert-Equal '' "$($ManaDriverVersionPolicy.minimumVersion)$(@($ManaDriverVersionPolicy.knownBad) -join '')" 'No version policy is shipped until the SMEs approve one.'
+# Review I1: an optional RDMA driver is listed but never makes the required drivers outdated.
+$rdmaFinding = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_0003\6&a&0&2'; installedDriver = [pscustomobject]@{ driverVersion = '1.5.0.0' } }
+    ); manaPackages = @(); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $rdmaFinding -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|2.1.0.0' "$($status.status)|$($status.evaluatedVersion)" 'An older optional RDMA driver does not make the Ethernet driver outdated.'
+Assert-Equal 'False,True' (@($status.installed | ForEach-Object { $_.optional }) -join ',') 'The RDMA driver is still listed, marked optional.'
+$rdmaOnly = [pscustomobject]@{ manaDevices = @($rdmaFinding.manaDevices[1]); manaPackages = @(New-StagedPackage ethernet '01/01/2025,2.0.0.0' 'manavf.inf_b'); driverStoreFound = $true; systemHiveRead = $true }
+Assert-Equal 'outdated|driver-store' "$((Get-ManaDriverVersionStatus -Finding $rdmaOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy).status)|$((Get-ManaDriverVersionStatus -Finding $rdmaOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy).evidenceSource)" 'With only the RDMA driver installed, the staged Ethernet package is evaluated.'
+Assert-Equal '2.1.0.0' "$(ConvertTo-ManaDriverVersion -Text '2.1')" 'A short version is normalized to four parts.'
+# Copilot review: a required device whose driver key cannot be read keeps the status unknown, even when another
+# device or a staged package has a compatible version.
+$keyError = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'PCI\VEN_1414&DEV_00BA\5&a&0&0'; installedDriver = [pscustomobject]@{ driverVersion = $null; readError = 'Control\Class\{x}\0007 has no DriverVersion or InfPath' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } }
+    ); manaPackages = @((New-StagedPackage bus '01/01/2026,2.1.0.0' 'mana_bus_vf.inf_a')); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $keyError -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-True ($status.status -eq 'unknown' -and $status.evidenceSource -eq 'installed' -and $status.reason -match 'DEV_00BA') 'A device whose driver key cannot be read makes the version unknown, never compatible.'
+# Copilot review: a Driver value that cannot be read is kept on its device instead of failing the enumeration.
+$badDriverReader = [pscustomobject]@{ Inner = $enumReader }
+$badDriverReader | Add-Member ScriptMethod GetSubKeyNames { Param($key) $this.Inner.GetSubKeyNames($key) }
+$badDriverReader | Add-Member ScriptMethod ReadDword { Param($key, $name) $this.Inner.ReadDword($key, $name) }
+$badDriverReader | Add-Member ScriptMethod ReadMultiString { Param($key, $name) $this.Inner.ReadMultiString($key, $name) }
+$badDriverReader | Add-Member ScriptMethod ReadString { Param($key, $name) if ($name -eq 'Driver') { throw "'$key\Driver' is not a registry string." } $this.Inner.ReadString($key, $name) }
+$devices = @(Get-OfflineManaDevice -Reader $badDriverReader -ControlSet 'ControlSet001')
+Assert-True ($devices.Count -eq 2 -and @($devices | Where-Object { $_.driverReadError -match 'not a registry string' }).Count -eq 2 -and $devices[1].service -eq 'Mana') 'An unreadable Driver value is recorded on the device and the enumeration continues.'
+# PR review: a seen, unbound VF is matched against its own IDs, so a package only another revision can use does not
+# count, and a better-ranked match wins over a newer, higher one.
+$vfIds = @('PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00', 'PCI\VEN_1414&DEV_00BA&REV_00', 'PCI\VEN_1414&DEV_00BA')
+$unboundVf = [pscustomobject]@{ path = 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00\5&a&0&0'; hardwareIds = $vfIds; installedDriver = $null }
+$rev00 = New-StagedPackage bus '01/01/2025,2.0.0.0' 'mana_bus_vf.inf_rev00' -HardwareIds 'PCI\VEN_1414&DEV_00BA&REV_00'
+$rev01 = New-StagedPackage bus '01/01/2026,3.0.0.0' 'mana_bus_vf.inf_rev01' -HardwareIds 'PCI\VEN_1414&DEV_00BA&REV_01'
+$generic = New-StagedPackage bus '01/01/2026,3.0.0.0' 'mana_bus_vf.inf_generic' -HardwareIds 'PCI\VEN_1414&DEV_00BA'
+$status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices = @($unboundVf); manaPackages = @($rev00, $rev01); driverStoreFound = $true; systemHiveRead = $true }) -MinimumVersion '3.0.0.0' -Policy $emptyPolicy
+Assert-Equal 'outdated|driver-store|2.0.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'A package for another revision is not a candidate for the seen VF.'
+$status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices = @($unboundVf); manaPackages = @($rev00, $generic); driverStoreFound = $true; systemHiveRead = $true }) -MinimumVersion '3.0.0.0' -Policy $emptyPolicy
+Assert-Equal 'outdated|driver-store|2.0.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'A better-ranked ID match wins over a newer package that matches a less specific ID.'
+$status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices = @($unboundVf); manaPackages = @($rev01); driverStoreFound = $true; systemHiveRead = $true }) -MinimumVersion '3.0.0.0' -Policy $emptyPolicy
+Assert-Equal 'not-installed' "$($status.status)" 'With no package the seen VF can use, there is no staged version to evaluate.'
+# haagha review #2: a package matched only through the instance ID ranks after every listed ID.
+$instanceOnly = New-StagedPackage bus '01/01/2027,3.0.0.0' 'mana_bus_vf.inf_instance' -HardwareIds 'PCI\VEN_1414&DEV_00BA&SUBSYS_9&REV_00'
+$selected = Select-ManaStagedDriver -Candidates @($instanceOnly, $rev00) -DeviceIds @('PCI\VEN_1414&DEV_00BA&REV_00') -MatchId 'PCI\VEN_1414&DEV_00BA&SUBSYS_9&REV_00'
+Assert-Equal '2.0.0.0|mana_bus_vf.inf_rev00' "$($selected.version)|$($selected.package)" 'A package matched only through the instance ID ranks after a listed-ID match, even when newer.'
+# haagha review #3: an unrecognized MANA_BUS child is listed but never counted.
+$unknownRole = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_0099\6&a&0&3'; installedDriver = [pscustomobject]@{ driverVersion = '1.0.0.0' } }
+    ); manaPackages = @(); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $unknownRole -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|installed|2.1.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'An older driver on an unrecognized MANA_BUS child does not make the Ethernet driver outdated.'
+$status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices = @($unknownRole.manaDevices[1]); manaPackages = @((New-StagedPackage ethernet '01/01/2026,2.1.0.0' 'manavf.inf_b')); driverStoreFound = $true; systemHiveRead = $true }) -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|driver-store|2.1.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'With only an unrecognized child installed, the staged Ethernet package is evaluated.'
+# haagha review #4: a required function with nothing installed yet is evaluated from the package it will get.
+$busOnly = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00\5&a&0&0'; hardwareIds = $vfIds; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; hardwareIds = @('MANA_BUS\VEN_1414&ROLE_004C'); installedDriver = $null }
+    ); manaPackages = @((New-StagedPackage ethernet '01/01/2025,2.0.0.0' 'manavf.inf_old')); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $busOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'outdated|installed+driver-store|2.0.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'An older staged Ethernet package for a device with no driver yet is evaluated next to the installed bus driver.'
+$busOnly.manaPackages = @()
+$status = Get-ManaDriverVersionStatus -Finding $busOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|installed|2.1.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'With nothing staged for the missing function, only the installed driver is evaluated.'
+# haagha review #5: with no minimum and no known-bad versions, a version that cannot be read is not-evaluated.
+$status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Installed '') -MinimumVersion '' -Policy $emptyPolicy
+Assert-True ($status.status -eq 'not-evaluated' -and $status.reason -match 'no readable DriverVersion') 'An unreadable installed version with no policy is not-evaluated, with the reason kept.'
+$status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Packages (New-StagedPackage ethernet '2.0.0.0' 'manavf.inf_a'), (New-StagedPackage ethernet '05/01/2026,2.1.0.0' 'manavf.inf_b')) -MinimumVersion '' -Policy $emptyPolicy
+Assert-True ($status.status -eq 'not-evaluated' -and $status.reason -match 'cannot be established') 'A staged package that cannot be selected with no policy is not-evaluated, with the reason kept.'
+Write-Host "PASS: $($versionCases.Count + 28) MANA driver version cases (parsing, installed driver key, status against a policy or an operator minimum, Plug and Play package selection)."
+
 # --- A SYSTEM reader that fails to close invalidates what it read ----------------------------------
 $assessRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mana-win-dispose-" + [guid]::NewGuid().ToString('N'))
 try {
@@ -472,6 +620,11 @@ namespace RslManaTest
             "$vfKey|ConfigFlags"                     = [uint32]0x20
             "$vfKey|HardwareID"                      = [string[]]@('PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414&REV_00', 'PCI\VEN_1414&DEV_00BA&SUBSYS_00B91414', 'PCI\VEN_1414&DEV_00BA&CC_020000', 'PCI\VEN_1414&DEV_00BA&CC_0200')
             "$vfKey|CompatibleIDs"                   = [string[]]@('PCI\VEN_1414&DEV_00BA&REV_00', 'PCI\VEN_1414&DEV_00BA', 'PCI\VEN_1414&CC_020000', 'PCI\VEN_1414&CC_0200')
+            # The driver Plug and Play installed on the VF: its software key under Control\Class.
+            "$vfKey|Driver"                          = '{4d36e97d-e325-11ce-bfc1-08002be10318}\0007'
+            'ControlSet002\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}\0007|DriverVersion' = '2.0.18.52'
+            'ControlSet002\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}\0007|DriverDate'    = '1-1-2026'
+            'ControlSet002\Control\Class\{4d36e97d-e325-11ce-bfc1-08002be10318}\0007|InfPath'       = 'oem7.inf'
         }
         [RslManaTest.HiveWriter]::Save((Join-Path $realWindows 'System32\config\SYSTEM'), $values)
 
@@ -489,6 +642,18 @@ namespace RslManaTest
         Assert-Equal 'ControlSet002|ControlSet001' "$($result.controlSet)|$($result.currentControlSet)" 'The real hive is assessed in its Select\Default control set.'
         Assert-Equal 'PCI\VEN_1414&DEV_00BA&REV_00' (@($result.manaDevices[0].hardwareIds) | Where-Object { $_ -eq 'PCI\VEN_1414&DEV_00BA&REV_00' }) 'The VF''s CompatibleIDs are read from the hive.'
         Assert-Equal 'READY' $result.verdict "The healthy next-boot control set with a revision-matched, reinstall-flagged VF is READY (problems: $($result.problems -join ';'); unknowns: $($result.unknowns -join ';'))."
+        Assert-Equal '2.0.18.52|oem7.inf' "$($result.manaDevices[0].installedDriver.driverVersion)|$($result.manaDevices[0].installedDriver.infPath)" 'The installed driver is read from the real hive through the device''s Driver value.'
+        # Only the VF has an installed driver; the Ethernet child is not enumerated yet, so its staged package counts too.
+        Assert-Equal 'not-evaluated|installed+driver-store|2.0.18.52' "$($result.manaDriverVersion.status)|$($result.manaDriverVersion.evidenceSource)|$($result.manaDriverVersion.evaluatedVersion)" 'With no policy the installed version is reported but not evaluated.'
+        $result = Get-ManaOfflineAssessment -WindowsRoot $realWindows -MinimumManaDriverVersion '2.1.0.0'
+        Assert-True ($result.manaDriverVersion.status -eq 'outdated' -and $result.verdict -eq 'READY' -and @($result.problems).Count -eq 0) 'An outdated driver is reported without changing the verdict or the problems.'
+        # Copilot review: a Driver value of the wrong type is version-only evidence; the readiness facts stay readable.
+        $values["$vfKey|Driver"] = [uint32]7
+        Remove-Item -LiteralPath (Join-Path $realWindows 'System32\config\SYSTEM') -Force
+        [RslManaTest.HiveWriter]::Save((Join-Path $realWindows 'System32\config\SYSTEM'), $values)
+        $result = Get-ManaOfflineAssessment -WindowsRoot $realWindows -MinimumManaDriverVersion '2.0.0.0'
+        Assert-True ($result.systemHiveRead -and $result.verdict -eq 'READY' -and $result.manaDriverVersion.status -eq 'unknown' -and $result.manaDevices[0].installedDriver.readError -match 'Driver value could not be read') "A Driver value that is not a string leaves the verdict READY and the version unknown (verdict $($result.verdict); version $($result.manaDriverVersion.status))."
+        Assert-True (@($result.readWarnings | Where-Object { $_ -match 'installed driver of PCI' }).Count -eq 1 -and @($result.readWarnings | Where-Object { $_ -match 'SYSTEM hive' }).Count -eq 0) 'The Driver read failure is a per-device warning, never an unreadable SYSTEM hive.'
         Write-Host 'PASS: a real offreg hive: ReadMultiString, Select\Default selection and HardwareID/CompatibleIDs matching.'
     }
     finally { Remove-Item -LiteralPath $realRoot -Recurse -Force -ErrorAction SilentlyContinue }
@@ -505,5 +670,7 @@ Assert-True ($helperText -match 'Open-OfflineRegistryReader') 'Hives must be rea
 Assert-True ($sourceText -match '\[MANA-EVIDENCE-JSON\]') 'The detector must emit the shared MANA evidence marker.'
 Assert-True ($sourceText -match "scenario\s*=\s*'mana-readiness'") 'The scenario must match linux-detect-mana-readiness.'
 Assert-True ($sourceText -match '(?m)^\s*unknowns\s*=\s*\(\(\$unknowns') 'The evidence must carry top-level unknowns, as linux-detect-mana-readiness does.'
+Assert-True ($sourceText -match "Test-ManaDriverVersionText -Text \`$MinimumManaDriverVersion") 'MinimumManaDriverVersion must be validated before use.'
+Assert-True ($sourceText -match "mana-driver-version-below-minimum" -and $sourceText -match "mana-driver-version-known-bad") 'Version findings are reported as risk indicators.'
 Assert-True ($helperText -match '(?s)\.Dispose\(\).*\.Dispose\(\)') 'Each reader must be disposed.'
 Write-Host 'PASS: read-only contract (no hive mounts, registry writes or disk changes) and the evidence contract.'

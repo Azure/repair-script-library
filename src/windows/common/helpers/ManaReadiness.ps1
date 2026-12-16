@@ -12,13 +12,45 @@
     A fact that could not be established is unknown, never missing. Functions here never log: read problems
     are returned in the finding's readWarnings for the calling script to log.
 
+    The finding's manaDriverVersion reports the MANA driver version installed on each seen device and the versions
+    staged in the driver store, and compares them with $ManaDriverVersionPolicy or a minimum the caller passes. The
+    version status never changes the verdict, problems or unknowns.
+
 .NOTES
     Name:     ManaReadiness.ps1
     Requires: OfflineRepairCommon.ps1 (for Open-OfflineRegistryReader).
 
 .VERSION
     v1.0: Initial version.
+    v1.1: Installed and staged MANA driver versions, and a version status against a policy.
 #>
+
+# Approved MANA driver version policy. Empty until a minimum version and the known-bad versions are agreed with the
+# MANA and Networking SMEs (ADO 41141289): with no policy every version is reported as not-evaluated. A version
+# string here is four dotted numbers, as in the INF DriverVer, for example '2.0.18.52'.
+$ManaDriverVersionPolicy = [pscustomobject]@{
+    source         = ''
+    minimumVersion = ''
+    knownBad       = @()
+}
+
+function ConvertTo-ManaDriverVersion {
+    # The version in a DriverVersion value ('2.0.18.52') or an INF DriverVer ('01/02/2026,2.0.18.52'), or $null.
+    # Always four parts, missing parts 0, so '2.1' and '2.1.0.0' compare equal.
+    Param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $match = [regex]::Match($Text, '(?:^|,)\s*(\d{1,9}(?:\.\d{1,9}){1,3})\s*$')
+    if (-not $match.Success) { return $null }
+    $parts = @($match.Groups[1].Value -split '\.' | ForEach-Object { [int]$_ })
+    while ($parts.Count -lt 4) { $parts += 0 }
+    return [version]::new($parts[0], $parts[1], $parts[2], $parts[3])
+}
+
+function Test-ManaDriverVersionText {
+    # True when $Text is a version this helper can compare: two to four dotted numbers.
+    Param([AllowNull()][AllowEmptyString()][string]$Text)
+    return ([string]$Text -match '^\d{1,9}(\.\d{1,9}){1,3}$') -and $null -ne (ConvertTo-ManaDriverVersion -Text $Text)
+}
 function Get-InfLineWithoutComment {
     # A semicolon starts a comment unless it is inside a quoted string.
     Param([string]$Line)
@@ -375,16 +407,237 @@ function Get-OfflineManaDevice {
                 $flags = $Reader.ReadDword($key, 'ConfigFlags')
                 $matchIds = @(@($Reader.ReadMultiString($key, 'HardwareID')) + @($Reader.ReadMultiString($key, 'CompatibleIDs')) |
                         Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().ToUpperInvariant() } | Select-Object -Unique)
+                # The Driver value only locates version metadata, so a value that cannot be read is kept on the device
+                # and never makes the readiness facts unreadable.
+                $driverKey = $null
+                $driverReadError = $null
+                try { $driverKey = $Reader.ReadString($key, 'Driver') }
+                catch { $driverReadError = $_.Exception.Message }
                 $devices += [pscustomobject]@{
-                    path        = "$bus\$id\$instance"
-                    service     = $Reader.ReadString($key, 'Service')
-                    configFlags = $(if ($null -eq $flags) { 0 } else { [int]$flags })
-                    hardwareIds = $matchIds
+                    path            = "$bus\$id\$instance"
+                    service         = $Reader.ReadString($key, 'Service')
+                    configFlags     = $(if ($null -eq $flags) { 0 } else { [int]$flags })
+                    hardwareIds     = $matchIds
+                    driverKey       = $driverKey
+                    driverReadError = $driverReadError
+                    installedDriver = $null
                 }
             }
         }
     }
     return $devices
+}
+
+function Get-OfflineInstalledDriver {
+    # The driver Plug and Play installed on a device: its Enum key's Driver value names the software key
+    # Control\Class\{class GUID}\nnnn, which records the version, date, INF and provider. $null only when the device
+    # has no Driver value. A Driver value of another shape is not followed, and a referenced key without a version or
+    # INF is a read error, so the device's version is unknown rather than skipped.
+    Param([Parameter(Mandatory = $true)]$Reader, [Parameter(Mandatory = $true)][string]$ControlSet, [AllowNull()][AllowEmptyString()][string]$DriverKey)
+
+    if ([string]::IsNullOrWhiteSpace($DriverKey)) { return $null }
+    if ($DriverKey -notmatch '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}\\\d{4}$') {
+        return [pscustomobject]@{ driverVersion = $null; driverDate = $null; infPath = $null; providerName = $null; readError = 'the Driver value is not a Control\Class key' }
+    }
+    $key = "$ControlSet\Control\Class\$DriverKey"
+    $installed = [pscustomobject]@{
+        driverVersion = $Reader.ReadString($key, 'DriverVersion')
+        driverDate    = $Reader.ReadString($key, 'DriverDate')
+        infPath       = $Reader.ReadString($key, 'InfPath')
+        providerName  = $Reader.ReadString($key, 'ProviderName')
+        readError     = $null
+    }
+    if (-not $installed.driverVersion -and -not $installed.infPath) { $installed.readError = "Control\Class\$DriverKey has no DriverVersion or InfPath" }
+    return $installed
+}
+
+function ConvertTo-ManaDriverDate {
+    # The date in an INF DriverVer ('01/02/2026,2.0.18.52'), or $null.
+    Param([AllowNull()][AllowEmptyString()][string]$Text)
+    $match = [regex]::Match("$Text", '^\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})\s*(?:,|$)')
+    if (-not $match.Success) { return $null }
+    try { return [datetime]::new([int]$match.Groups[3].Value, [int]$match.Groups[1].Value, [int]$match.Groups[2].Value) }
+    catch { return $null }
+}
+
+function Select-ManaStagedDriver {
+    # The version of the staged package Plug and Play would install from $Candidates, following its selection order:
+    # the best-ranked match first (approximated by the position of the matched ID in the device's HardwareID then
+    # CompatibleIDs list), then the newest DriverVer date, then the highest version. $DeviceIds are the device's IDs;
+    # without them (no device seen yet) the rank cannot be known, so packages listing different IDs for $MatchId
+    # resolve only when they carry the same version. Returns version $null with a reason when the package cannot be
+    # established.
+    # Assumption: the signer and feature-score parts of the Plug and Play rank are not modeled. Every MANA package is
+    # Microsoft-signed and declares no feature score, so those parts tie and only the ID match decides the rank; the
+    # update action (ADO 41141291) relies on this and must revisit it before accepting any other signer.
+    Param([object[]]$Candidates, [AllowEmptyCollection()][string[]]$DeviceIds = @(), [string]$MatchId)
+
+    $ids = @($DeviceIds | Where-Object { $_ } | ForEach-Object { "$_".ToUpperInvariant() })
+    $ranked = @($Candidates | ForEach-Object {
+            $infIds = @($_.hardwareIds | Where-Object { $_ } | ForEach-Object { "$_".ToUpperInvariant() })
+            $rank = $null
+            $key = ''
+            if ($ids.Count) {
+                $rank = @(for ($i = 0; $i -lt $ids.Count; $i++) { if ($infIds -ccontains $ids[$i]) { $i } })[0]
+                # Matched only through the device's instance ID, which is not one of its HardwareID/CompatibleIDs:
+                # ranked after every listed ID.
+                if ($null -eq $rank) { $rank = $ids.Count }
+            }
+            else { $key = (@($infIds | Where-Object { Test-ManaIdMatch -A $MatchId -B $_ } | Sort-Object -Unique) -join '|') }
+            [pscustomobject]@{ package = "$($_.package)"; version = (ConvertTo-ManaDriverVersion -Text "$($_.driverVer)"); date = (ConvertTo-ManaDriverDate -Text "$($_.driverVer)"); rank = $rank; key = $key }
+        })
+    $unreadable = @($ranked | Where-Object { -not $_.version })
+    if ($unreadable.Count) { return [pscustomobject]@{ version = $null; package = $null; reason = "no readable DriverVer in $(@($unreadable | ForEach-Object { $_.package }) -join ', ')" } }
+
+    if ($ids.Count) {
+        $bestRank = @($ranked | ForEach-Object { $_.rank } | Sort-Object)[0]
+        $best = @($ranked | Where-Object { $_.rank -eq $bestRank })
+    }
+    elseif (@($ranked | ForEach-Object { $_.key } | Sort-Object -Unique).Count -gt 1) {
+        $distinct = @($ranked | ForEach-Object { $_.version } | Sort-Object -Unique)
+        if ($distinct.Count -eq 1) { return [pscustomobject]@{ version = $distinct[0]; package = $ranked[0].package; reason = $null } }
+        return [pscustomobject]@{ version = $null; package = $null; reason = "packages $(@($ranked | ForEach-Object { $_.package }) -join ', ') list different hardware IDs, so which one ranks first depends on a device not seen yet" }
+    }
+    else { $best = $ranked }
+
+    if ($best.Count -gt 1) {
+        $undated = @($best | Where-Object { -not $_.date })
+        if ($undated.Count) { return [pscustomobject]@{ version = $null; package = $null; reason = "no readable DriverVer date in $(@($undated | ForEach-Object { $_.package }) -join ', ')" } }
+    }
+    $winner = @($best | Sort-Object -Property @{ Expression = { $_.date }; Descending = $true }, @{ Expression = { $_.version }; Descending = $true })[0]
+    return [pscustomobject]@{ version = $winner.version; package = $winner.package; reason = $null }
+}
+
+function Get-ManaDriverVersionStatus {
+    # Compares the MANA driver versions of one finding with the approved policy, or with $MinimumVersion when the
+    # caller passes one. Only the drivers networking needs are evaluated, the VF bus and Ethernet drivers: the optional
+    # RDMA function (mana_ib) and any unrecognized MANA_BUS child are listed but never counted. When any required device
+    # has a driver installed, the lowest installed version counts, together with the staged package for a required
+    # function that has no installed driver yet (evidence installed+driver-store). Otherwise the staged packages do:
+    # for each required device already seen (matched by its own
+    # HardwareID/CompatibleIDs), or else each required function (VF bus, Net-class Ethernet), the package Plug and
+    # Play would select (Select-ManaStagedDriver: rank, then DriverVer date, then version), then the lowest across
+    # them, so a newer package for one function cannot hide an older one for another. Status:
+    #   not-installed  no MANA driver installed or staged for a required function
+    #   not-evaluated  no minimum and no known-bad versions to compare with (also when a version cannot be read)
+    #   compatible     at or above the minimum, if any, and not a known-bad version
+    #   outdated / known-bad
+    #   unknown        with a policy or minimum: a version could not be read, parsed or selected; or the facts could
+    #                  not be read
+    Param([Parameter(Mandatory = $true)]$Finding, [string]$MinimumVersion = '', $Policy = $ManaDriverVersionPolicy)
+
+    $minimum = $(if ($MinimumVersion) { $MinimumVersion } else { "$($Policy.minimumVersion)" })
+    $policySource = $(if ($MinimumVersion) { 'operator' } elseif ($Policy.source) { "$($Policy.source)" } else { 'none' })
+    $knownBad = @($Policy.knownBad | Where-Object { $_ } | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$_" } | Where-Object { $_ })
+    $ids = Get-ManaFunctionId
+    $optionalIds = @($ids.nonEthernet.Keys)
+
+    $installed = @($Finding.manaDevices | Where-Object { $_.installedDriver } | ForEach-Object {
+            $device = $_
+            [pscustomobject]@{
+                device       = $device.path
+                version      = $device.installedDriver.driverVersion
+                driverDate   = $device.installedDriver.driverDate
+                infPath      = $device.installedDriver.infPath
+                providerName = $device.installedDriver.providerName
+                readError    = $device.installedDriver.readError
+                optional     = [bool]@($optionalIds | Where-Object { "$($device.path)".ToUpperInvariant().StartsWith("$($_.ToUpperInvariant())\") -or "$($device.path)".ToUpperInvariant().StartsWith("$($_.ToUpperInvariant())&") }).Count
+            }
+        })
+    # Only the VF bus and Ethernet drivers are evaluated, the same devices the staged path looks at: an RDMA or
+    # unrecognized MANA_BUS child is listed but never counted.
+    $functionOf = {
+        Param([string]$Path)
+        $parts = $Path -split '\\'
+        $deviceId = "$($parts[0])\$($parts[1])"
+        if (Test-ManaIdMatch -A $deviceId -B $ids.vfBus) { 'bus' } elseif (Test-ManaIdMatch -A $deviceId -B $ids.ethernet) { 'ethernet' }
+    }
+    $required = @($installed | Where-Object { & $functionOf "$($_.device)" })
+    $installedFunctions = @($required | ForEach-Object { & $functionOf "$($_.device)" } | Sort-Object -Unique)
+    $noPolicy = -not $minimum -and -not $knownBad.Count
+    $usable = @(Get-ManaUsablePackage -Packages @($Finding.manaPackages))
+    $stagedVersions = @($usable | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$($_.driverVer)" } | Where-Object { $_ } | Sort-Object -Descending -Unique)
+    # The usable packages Plug and Play could install, matched the way the readiness verdict matches them: for each
+    # required device Windows has already seen, against that device's own HardwareID/CompatibleIDs; for a required
+    # function with no device yet, against the function's ID.
+    $seen = @($Finding.manaDevices | Where-Object { $_ } | ForEach-Object {
+            $parts = "$($_.path)" -split '\\'
+            $deviceId = "$($parts[0])\$($parts[1])"
+            $function = $(if (Test-ManaIdMatch -A $deviceId -B $ids.vfBus) { 'bus' } elseif (Test-ManaIdMatch -A $deviceId -B $ids.ethernet) { 'ethernet' })
+            if ($function) { [pscustomobject]@{ device = $_; deviceId = $deviceId; function = $function } }
+        })
+    $stagedTargets = @(ForEach ($function in @(@('bus', $ids.vfBus, ''), @('ethernet', $ids.ethernet, 'Net'))) {
+            $classOk = @($usable | Where-Object { -not $function[2] -or "$($_.class)" -eq $function[2] })
+            $devicesOfFunction = @($seen | Where-Object { $_.function -eq $function[0] })
+            if ($devicesOfFunction.Count) {
+                ForEach ($entry in $devicesOfFunction) {
+                    $deviceIds = @($entry.device.hardwareIds | Where-Object { $_ })
+                    $candidates = @($classOk | Where-Object { Test-ManaDeviceDriverStaged -DevicePath $entry.device.path -DeviceIds $deviceIds -Packages @($_) })
+                    if ($candidates.Count) { [pscustomobject]@{ function = $function[0]; name = "$($entry.device.path)"; candidates = $candidates; deviceIds = $deviceIds; matchId = $entry.deviceId } }
+                }
+            }
+            else {
+                $candidates = @($usable | Where-Object { Test-ManaPackageCoverage -Packages @($_) -Id $function[1] -Class $function[2] })
+                if ($candidates.Count) { [pscustomobject]@{ function = $function[0]; name = $function[0]; candidates = $candidates; deviceIds = @(); matchId = $function[1] } }
+            }
+        })
+
+    $result = [ordered]@{
+        status           = 'unknown'
+        evidenceSource   = 'none'
+        evaluatedVersion = $null
+        installed        = $installed
+        stagedVersions   = @($stagedVersions | ForEach-Object { "$_" })
+        minimumVersion   = $(if ($minimum) { $minimum } else { $null })
+        policySource     = $policySource
+        reason           = $null
+    }
+
+    if ($minimum -and -not (Test-ManaDriverVersionText -Text $minimum)) { $result.reason = "the minimum version '$minimum' is not a version"; return $result }
+    if (-not $Finding.systemHiveRead) { $result.reason = 'the SYSTEM hive could not be read'; return $result }
+
+    # A version that cannot be read or selected is unknown only when there is something to compare it with; with no
+    # minimum and no known-bad versions it is not-evaluated, keeping the reason, so an empty policy raises no noise.
+    $cannotEvaluate = {
+        Param([string]$Reason)
+        $result.reason = $Reason
+        if ($noPolicy) { $result.status = 'not-evaluated' }
+        return $result
+    }
+    if ($required.Count) {
+        $result.evidenceSource = 'installed'
+        $unreadable = @($required | Where-Object { -not (ConvertTo-ManaDriverVersion -Text "$($_.version)") })
+        if ($unreadable.Count) { return (& $cannotEvaluate "no readable DriverVersion for $(@($unreadable | ForEach-Object { $_.device }) -join ', ')") }
+        $versions = @($required | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$($_.version)" })
+        # A required function with no installed driver yet (the bus installed, the Ethernet child not) gets the staged
+        # package Plug and Play will install for it at the next boot, so an older staged package is not missed.
+        ForEach ($target in @($stagedTargets | Where-Object { $installedFunctions -notcontains $_.function })) {
+            $result.evidenceSource = 'installed+driver-store'
+            $selected = Select-ManaStagedDriver -Candidates $target.candidates -DeviceIds $target.deviceIds -MatchId $target.matchId
+            if (-not $selected.version) { return (& $cannotEvaluate "the staged driver for $($target.name) cannot be established: $($selected.reason)") }
+            $versions += $selected.version
+        }
+    }
+    elseif ($stagedTargets.Count) {
+        $result.evidenceSource = 'driver-store'
+        $versions = @()
+        ForEach ($target in $stagedTargets) {
+            $selected = Select-ManaStagedDriver -Candidates $target.candidates -DeviceIds $target.deviceIds -MatchId $target.matchId
+            if (-not $selected.version) { return (& $cannotEvaluate "the staged driver for $($target.name) cannot be established: $($selected.reason)") }
+            $versions += $selected.version
+        }
+    }
+    elseif (-not $Finding.driverStoreFound) { $result.reason = 'the driver store could not be read'; return $result }
+    else { $result.status = 'not-installed'; return $result }
+
+    $lowest = @($versions | Sort-Object)[0]
+    $result.evaluatedVersion = "$lowest"
+    $bad = @($versions | Where-Object { $knownBad -contains $_ })
+    if ($bad.Count) { $result.status = 'known-bad'; $result.reason = "$($bad[0]) is a known-bad MANA driver version" }
+    elseif ($minimum -and $lowest -lt (ConvertTo-ManaDriverVersion -Text $minimum)) { $result.status = 'outdated'; $result.reason = "$lowest is below the minimum $minimum" }
+    elseif ($minimum -or $knownBad.Count) { $result.status = 'compatible' }
+    else { $result.status = 'not-evaluated' }
+    return $result
 }
 
 function Resolve-ManaBootControlSet {
@@ -411,7 +664,8 @@ function Resolve-ManaBootControlSet {
 
 function Get-ManaOfflineAssessment {
     # Gathers every MANA readiness fact for the Windows installation at $WindowsRoot (e.g. F:\Windows).
-    Param([Parameter(Mandatory = $true)][string]$WindowsRoot)
+    # $MinimumManaDriverVersion, when given, replaces the policy minimum for the version status only.
+    Param([Parameter(Mandatory = $true)][string]$WindowsRoot, [string]$MinimumManaDriverVersion = '')
 
     $finding = [ordered]@{
         windowsRoot      = $WindowsRoot
@@ -434,6 +688,7 @@ function Get-ManaOfflineAssessment {
         unknowns         = @()
         optionalDevicesWithoutDriver = @()
         incompletePackages = @()
+        manaDriverVersion = $null
         readWarnings     = @()
     }
 
@@ -484,6 +739,18 @@ function Get-ManaOfflineAssessment {
             $finding.architecture = $system.ReadString("$controlSet\Control\Session Manager\Environment", 'PROCESSOR_ARCHITECTURE')
             $finding.netvsc = Get-OfflineServiceState -Reader $system -ControlSet $controlSet -ServiceName 'netvsc' -WindowsRoot $WindowsRoot
             $finding.manaDevices = @(Get-OfflineManaDevice -Reader $system -ControlSet $controlSet)
+            # The installed driver version is informational: a key that cannot be read is recorded on its device and
+            # never makes the readiness facts unknown.
+            ForEach ($device in $finding.manaDevices) {
+                try {
+                    if ($device.driverReadError) { throw "the Driver value could not be read: $($device.driverReadError)" }
+                    $device.installedDriver = Get-OfflineInstalledDriver -Reader $system -ControlSet $controlSet -DriverKey $device.driverKey
+                }
+                catch {
+                    $device.installedDriver = [pscustomobject]@{ driverVersion = $null; driverDate = $null; infPath = $null; providerName = $null; readError = $_.Exception.Message }
+                    $finding.readWarnings += "could not read the installed driver of $($device.path): $($_.Exception.Message)"
+                }
+            }
             # Services named by the packages, plus any service a seen MANA device is still bound to: a device bound
             # to a service whose key was deleted has no driver.
             $serviceNames = @(@($finding.manaPackages | ForEach-Object { $_.services }) +
@@ -510,5 +777,6 @@ function Get-ManaOfflineAssessment {
     $finding.unknowns = @($assessment.unknowns)
     $finding.optionalDevicesWithoutDriver = @($assessment.optionalDevicesWithoutDriver)
     $finding.incompletePackages = @($assessment.incompletePackages)
+    $finding.manaDriverVersion = Get-ManaDriverVersionStatus -Finding ([pscustomobject]$finding) -MinimumVersion $MinimumManaDriverVersion
     return $finding
 }
