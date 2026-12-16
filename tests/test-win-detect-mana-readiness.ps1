@@ -429,7 +429,35 @@ $status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices =
 Assert-Equal 'outdated|driver-store|2.0.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'A better-ranked ID match wins over a newer package that matches a less specific ID.'
 $status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices = @($unboundVf); manaPackages = @($rev01); driverStoreFound = $true; systemHiveRead = $true }) -MinimumVersion '3.0.0.0' -Policy $emptyPolicy
 Assert-Equal 'not-installed' "$($status.status)" 'With no package the seen VF can use, there is no staged version to evaluate.'
-Write-Host "PASS: $($versionCases.Count + 20) MANA driver version cases (parsing, installed driver key, status against a policy or an operator minimum, Plug and Play package selection)."
+# haagha review #2: a package matched only through the instance ID ranks after every listed ID.
+$instanceOnly = New-StagedPackage bus '01/01/2027,3.0.0.0' 'mana_bus_vf.inf_instance' -HardwareIds 'PCI\VEN_1414&DEV_00BA&SUBSYS_9&REV_00'
+$selected = Select-ManaStagedDriver -Candidates @($instanceOnly, $rev00) -DeviceIds @('PCI\VEN_1414&DEV_00BA&REV_00') -MatchId 'PCI\VEN_1414&DEV_00BA&SUBSYS_9&REV_00'
+Assert-Equal '2.0.0.0|mana_bus_vf.inf_rev00' "$($selected.version)|$($selected.package)" 'A package matched only through the instance ID ranks after a listed-ID match, even when newer.'
+# haagha review #3: an unrecognized MANA_BUS child is listed but never counted.
+$unknownRole = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_0099\6&a&0&3'; installedDriver = [pscustomobject]@{ driverVersion = '1.0.0.0' } }
+    ); manaPackages = @(); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $unknownRole -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|installed|2.1.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'An older driver on an unrecognized MANA_BUS child does not make the Ethernet driver outdated.'
+$status = Get-ManaDriverVersionStatus -Finding ([pscustomobject]@{ manaDevices = @($unknownRole.manaDevices[1]); manaPackages = @((New-StagedPackage ethernet '01/01/2026,2.1.0.0' 'manavf.inf_b')); driverStoreFound = $true; systemHiveRead = $true }) -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|driver-store|2.1.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'With only an unrecognized child installed, the staged Ethernet package is evaluated.'
+# haagha review #4: a required function with nothing installed yet is evaluated from the package it will get.
+$busOnly = [pscustomobject]@{ manaDevices = @(
+        [pscustomobject]@{ path = 'PCI\VEN_1414&DEV_00BA&SUBSYS_1&REV_00\5&a&0&0'; hardwareIds = $vfIds; installedDriver = [pscustomobject]@{ driverVersion = '2.1.0.0' } },
+        [pscustomobject]@{ path = 'MANA_BUS\VEN_1414&ROLE_004C\6&a&0&1'; hardwareIds = @('MANA_BUS\VEN_1414&ROLE_004C'); installedDriver = $null }
+    ); manaPackages = @((New-StagedPackage ethernet '01/01/2025,2.0.0.0' 'manavf.inf_old')); driverStoreFound = $true; systemHiveRead = $true }
+$status = Get-ManaDriverVersionStatus -Finding $busOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'outdated|installed+driver-store|2.0.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'An older staged Ethernet package for a device with no driver yet is evaluated next to the installed bus driver.'
+$busOnly.manaPackages = @()
+$status = Get-ManaDriverVersionStatus -Finding $busOnly -MinimumVersion '2.1.0.0' -Policy $emptyPolicy
+Assert-Equal 'compatible|installed|2.1.0.0' "$($status.status)|$($status.evidenceSource)|$($status.evaluatedVersion)" 'With nothing staged for the missing function, only the installed driver is evaluated.'
+# haagha review #5: with no minimum and no known-bad versions, a version that cannot be read is not-evaluated.
+$status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Installed '') -MinimumVersion '' -Policy $emptyPolicy
+Assert-True ($status.status -eq 'not-evaluated' -and $status.reason -match 'no readable DriverVersion') 'An unreadable installed version with no policy is not-evaluated, with the reason kept.'
+$status = Get-ManaDriverVersionStatus -Finding (New-VersionFinding -Packages (New-StagedPackage ethernet '2.0.0.0' 'manavf.inf_a'), (New-StagedPackage ethernet '05/01/2026,2.1.0.0' 'manavf.inf_b')) -MinimumVersion '' -Policy $emptyPolicy
+Assert-True ($status.status -eq 'not-evaluated' -and $status.reason -match 'cannot be established') 'A staged package that cannot be selected with no policy is not-evaluated, with the reason kept.'
+Write-Host "PASS: $($versionCases.Count + 28) MANA driver version cases (parsing, installed driver key, status against a policy or an operator minimum, Plug and Play package selection)."
 
 # --- A SYSTEM reader that fails to close invalidates what it read ----------------------------------
 $assessRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mana-win-dispose-" + [guid]::NewGuid().ToString('N'))
@@ -615,7 +643,8 @@ namespace RslManaTest
         Assert-Equal 'PCI\VEN_1414&DEV_00BA&REV_00' (@($result.manaDevices[0].hardwareIds) | Where-Object { $_ -eq 'PCI\VEN_1414&DEV_00BA&REV_00' }) 'The VF''s CompatibleIDs are read from the hive.'
         Assert-Equal 'READY' $result.verdict "The healthy next-boot control set with a revision-matched, reinstall-flagged VF is READY (problems: $($result.problems -join ';'); unknowns: $($result.unknowns -join ';'))."
         Assert-Equal '2.0.18.52|oem7.inf' "$($result.manaDevices[0].installedDriver.driverVersion)|$($result.manaDevices[0].installedDriver.infPath)" 'The installed driver is read from the real hive through the device''s Driver value.'
-        Assert-Equal 'not-evaluated|installed|2.0.18.52' "$($result.manaDriverVersion.status)|$($result.manaDriverVersion.evidenceSource)|$($result.manaDriverVersion.evaluatedVersion)" 'With no policy the installed version is reported but not evaluated.'
+        # Only the VF has an installed driver; the Ethernet child is not enumerated yet, so its staged package counts too.
+        Assert-Equal 'not-evaluated|installed+driver-store|2.0.18.52' "$($result.manaDriverVersion.status)|$($result.manaDriverVersion.evidenceSource)|$($result.manaDriverVersion.evaluatedVersion)" 'With no policy the installed version is reported but not evaluated.'
         $result = Get-ManaOfflineAssessment -WindowsRoot $realWindows -MinimumManaDriverVersion '2.1.0.0'
         Assert-True ($result.manaDriverVersion.status -eq 'outdated' -and $result.verdict -eq 'READY' -and @($result.problems).Count -eq 0) 'An outdated driver is reported without changing the verdict or the problems.'
         # Copilot review: a Driver value of the wrong type is version-only evidence; the readiness facts stay readable.
