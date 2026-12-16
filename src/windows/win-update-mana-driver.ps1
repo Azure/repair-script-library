@@ -16,9 +16,13 @@
 #        empty until the MANA and Networking SMEs approve one, so every update is refused today. "Newest" is never
 #        assumed to be safe.
 #     3. The target version (TargetVersion, or else the highest approved version) must be approved, at or above the
-#        minimum, and not known-bad.
+#        minimum, not known-bad (even when approved), and newer than every installed VF bus and Ethernet driver.
 #     4. The repair VM must hold a complete MANA bus and Net-class Ethernet package at exactly the target version,
-#        each with a catalog whose Authenticode signature is valid.
+#        each with a catalog whose Authenticode signature is valid, matching each seen device's own
+#        HardwareID/CompatibleIDs.
+#
+#   Every independent gate is checked, so the report lists all blockers at once. The disk is found the way
+#   win-detect-mana-readiness finds it: brought online read-only if offline, and put back exactly as attached.
 #
 #   This draft only reports. Mode=Report (default) reads the disk and the repair VM, prints the plan and its
 #   blockers, and makes no changes. Mode=Update requires ConfirmUpdate=true and is refused in this version: applying
@@ -85,26 +89,28 @@ function Get-ManaPackageSignature {
 function Get-ManaDriverUpdatePlan {
     # Decides whether the MANA driver on one installation may be updated, and to which repair VM packages. Every
     # reason not to update is a blocker; the plan's actions are only listed, never applied, by this version.
+    # Every independent gate is checked so the report lists all blockers at once; actions are listed only when the
+    # plan has no blocker.
     Param(
         [Parameter(Mandatory = $true)]$Assessment,
         [Parameter(Mandatory = $true)]$VersionStatus,
         [AllowEmptyCollection()][object[]]$RepairVmPackages = @(),
         $UpdatePolicy = $ManaDriverUpdatePolicy,
+        $VersionPolicy = $ManaDriverVersionPolicy,
         [string]$TargetVersion = ''
     )
 
     $plan = [ordered]@{ decision = 'blocked'; targetVersion = $null; actions = @(); blockers = @() }
+    if ("$($VersionStatus.status)" -eq 'compatible') { $plan.decision = 'not-needed'; return [pscustomobject]$plan }
     switch ("$($VersionStatus.status)") {
         'outdated' { }
         'known-bad' { }
-        'compatible' { $plan.decision = 'not-needed'; return [pscustomobject]$plan }
-        'not-installed' { $plan.blockers += 'no MANA driver is installed: use win-fix-mana-driver to add one'; return [pscustomobject]$plan }
-        'not-evaluated' { $plan.blockers += 'no approved MANA driver version policy, so the installed version is not evaluated (ADO 41141289)'; return [pscustomobject]$plan }
-        default { $plan.blockers += "the installed MANA driver version is unknown ($($VersionStatus.reason)); it is never changed"; return [pscustomobject]$plan }
+        'not-installed' { $plan.blockers += 'no MANA driver is installed: use win-fix-mana-driver to add one' }
+        'not-evaluated' { $plan.blockers += 'no approved MANA driver version policy, so the installed version is not evaluated (ADO 41141289)' }
+        default { $plan.blockers += "the installed MANA driver version is unknown ($($VersionStatus.reason)); it is never changed" }
     }
-    if ("$($VersionStatus.evidenceSource)" -ne 'installed') {
-        $plan.blockers += 'the version was evaluated from staged packages, not from an installed driver: use win-fix-mana-driver'
-        return [pscustomobject]$plan
+    if (@('outdated', 'known-bad') -contains "$($VersionStatus.status)" -and "$($VersionStatus.evidenceSource)" -ne 'installed') {
+        $plan.blockers += 'the version was evaluated (at least partly) from staged packages, not only from installed drivers: use win-fix-mana-driver'
     }
     if (@($Assessment.problems).Count -or @($Assessment.unknowns).Count) {
         $plan.blockers += "the installation is not READY ($(@(@($Assessment.problems) + @($Assessment.unknowns)) -join '; ')): run win-fix-mana-driver first"
@@ -118,53 +124,82 @@ function Get-ManaDriverUpdatePlan {
     $target = $(if ($TargetVersion) { ConvertTo-ManaDriverVersion -Text $TargetVersion } else { $approved[0] })
     $plan.targetVersion = "$target"
     if ($approved -notcontains $target) { $plan.blockers += "target version $target is not an approved update version" }
+    $knownBad = @($VersionPolicy.knownBad | Where-Object { $_ } | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$_" } | Where-Object { $_ })
+    if ($knownBad -contains $target) { $plan.blockers += "target version $target is a known-bad MANA driver version, even though it is approved" }
     $minimum = $(if ($VersionStatus.minimumVersion) { ConvertTo-ManaDriverVersion -Text "$($VersionStatus.minimumVersion)" })
     if ($minimum -and $target -lt $minimum) { $plan.blockers += "target version $target is below the minimum $minimum" }
-    if ($VersionStatus.evaluatedVersion -and $target -le (ConvertTo-ManaDriverVersion -Text "$($VersionStatus.evaluatedVersion)")) {
-        $plan.blockers += "target version $target is not newer than the installed $($VersionStatus.evaluatedVersion)"
-    }
 
+    # The VF bus and Ethernet devices, installed or seen: every one must move to a newer version, and every one must
+    # be covered by the source package through its own HardwareID/CompatibleIDs.
     $ids = Get-ManaFunctionId
+    $functionOf = {
+        Param([string]$Path)
+        $parts = $Path -split '\\'
+        $deviceId = "$($parts[0])\$($parts[1])"
+        if (Test-ManaIdMatch -A $deviceId -B $ids.vfBus) { 'bus' } elseif (Test-ManaIdMatch -A $deviceId -B $ids.ethernet) { 'ethernet' }
+    }
+    $requiredInstalled = @($VersionStatus.installed | Where-Object { & $functionOf "$($_.device)" })
+    ForEach ($device in $requiredInstalled) {
+        $installedVersion = ConvertTo-ManaDriverVersion -Text "$($device.version)"
+        if (-not $installedVersion -or $target -le $installedVersion) {
+            $plan.blockers += "target version $target is not newer than $($device.device) at $($device.version)"
+        }
+    }
+    $requiredSeen = @($Assessment.manaDevices | Where-Object { $_ -and (& $functionOf "$($_.path)") })
+
+    $selected = @()
     ForEach ($function in @(@('bus', $ids.vfBus, ''), @('ethernet', $ids.ethernet, 'Net'))) {
         $candidates = @($RepairVmPackages | Where-Object {
                 $_.payload -eq 'complete' -and (ConvertTo-ManaDriverVersion -Text "$($_.driverVer)") -eq $target -and
                 (Test-ManaPackageCoverage -Packages @($_) -Id $function[1] -Class $function[2])
             })
         $signed = @($candidates | Where-Object { "$($_.signature)" -eq 'Valid' })
-        if (-not $candidates.Count) { $plan.blockers += "the repair VM has no complete MANA $($function[0]) package at version $target" }
-        elseif (-not $signed.Count) { $plan.blockers += "the repair VM's MANA $($function[0]) package at version $target is not validly signed ($(@($candidates | ForEach-Object { "$($_.package): $($_.signature)" }) -join ', '))" }
-        else { $plan.actions += [pscustomobject]@{ type = 'AddDriverPackage'; function = $function[0]; package = "$($signed[0].package)"; inf = "$($signed[0].inf)"; driverVer = "$($signed[0].driverVer)" } }
+        if (-not $candidates.Count) { $plan.blockers += "the repair VM has no complete MANA $($function[0]) package at version $target"; continue }
+        if (-not $signed.Count) { $plan.blockers += "the repair VM's MANA $($function[0]) package at version $target is not validly signed ($(@($candidates | ForEach-Object { "$($_.package): $($_.signature)" }) -join ', '))"; continue }
+        $devicesOfFunction = @($requiredSeen | Where-Object { (& $functionOf "$($_.path)") -eq $function[0] })
+        $usableSigned = $signed
+        ForEach ($device in $devicesOfFunction) {
+            $covering = @($signed | Where-Object { Test-ManaDeviceDriverStaged -DevicePath "$($device.path)" -DeviceIds @($device.hardwareIds | Where-Object { $_ }) -Packages @($_) })
+            if (-not $covering.Count) { $plan.blockers += "no signed $($function[0]) package at version $target matches the hardware IDs of $($device.path)" }
+            else { $usableSigned = @($usableSigned | Where-Object { $covering -contains $_ }) }
+        }
+        if ($usableSigned.Count) { $selected += [pscustomobject]@{ type = 'AddDriverPackage'; function = $function[0]; package = "$($usableSigned[0].package)"; inf = "$($usableSigned[0].inf)"; driverVer = "$($usableSigned[0].driverVer)" } }
+        elseif ($devicesOfFunction.Count -gt 1) { $plan.blockers += "no single signed $($function[0]) package at version $target covers every $($function[0]) device" }
     }
-    ForEach ($device in @($VersionStatus.installed | Where-Object { -not $_.optional })) {
-        $plan.actions += [pscustomobject]@{ type = 'ReinstallDevice'; device = "$($device.device)"; from = "$($device.version)"; to = "$target" }
+
+    if (-not $plan.blockers.Count) {
+        $plan.decision = 'update-planned'
+        $plan.actions = @($selected) + @($requiredInstalled | ForEach-Object { [pscustomobject]@{ type = 'ReinstallDevice'; device = "$($_.device)"; from = "$($_.version)"; to = "$target" } })
     }
-    if (-not $plan.blockers.Count) { $plan.decision = 'update-planned' }
     return [pscustomobject]$plan
 }
 
 $status = $STATUS_ERROR
 $report = [ordered]@{ schemaVersion = '1.0'; scenario = 'mana-driver-update'; producedBy = $scriptName; mode = $Mode; outcome = 'Failed' }
 try {
+    . .\src\windows\common\helpers\Get-Disk-Partitions-v3.ps1
     . .\src\windows\common\helpers\OfflineRepairCommon.ps1
-    . .\src\windows\common\helpers\Get-OfflineWindowsDisk.ps1
     . .\src\windows\common\helpers\ManaReadiness.ps1
 
     if ($Mode -eq 'Update' -and $ConfirmUpdate -ne 'true') {
         throw 'Mode=Update requires ConfirmUpdate=true. No changes were made.'
     }
 
-    $discoveryParameters = @{}
-    if (-not [string]::IsNullOrWhiteSpace($OsDriveLetter)) { $discoveryParameters.WindowsDrive = $OsDriveLetter }
-    $offline = Get-OfflineWindowsDisk @discoveryParameters
-    Write-OfflineRepairLog
-    if ([string]::IsNullOrWhiteSpace($OsDriveLetter) -and @($offline.Candidates).Count -gt 1) {
-        $candidateDrives = @($offline.Candidates | ForEach-Object { $_.Drive }) -join ', '
-        throw "Found $(@($offline.Candidates).Count) Windows installations ($candidateDrives). Refusing to guess; re-run with OsDriveLetter=<drive>."
+    # Read-only discovery, as win-detect-mana-readiness does: an offline disk is brought online read-only and put
+    # back in finally. A disk that cannot be read that way is reported, never prepared for writes.
+    if ($OsDriveLetter) { $osDrives = @($OsDriveLetter.TrimEnd(':').ToUpperInvariant()) }
+    else { $osDrives = @(Get-Windows-OsDrives-v3 -ReadOnly) }
+    if ($osDrives.Count -eq 0) {
+        throw 'No Windows installation could be read on any attached data disk without changing it. Confirm the source OS disk is attached and not offline because of a disk ID collision.'
     }
-    $windowsRoot = $offline.WindowsPath
-    Log-Output "START: $scriptName Mode=$Mode on $windowsRoot ($($offline.ProductName) build $($offline.BuildNumber))"
+    if ($osDrives.Count -gt 1) {
+        throw "Found $($osDrives.Count) Windows installations ($($osDrives -join ', ')). Refusing to guess; re-run with OsDriveLetter=<drive>."
+    }
+    $windowsRoot = "$($osDrives[0]):\Windows"
+    if (-not (Test-Path -LiteralPath "$windowsRoot\System32\config\SYSTEM" -PathType Leaf)) { throw "$windowsRoot is not a Windows installation." }
 
     $assessment = Get-ManaOfflineAssessment -WindowsRoot $windowsRoot -MinimumManaDriverVersion $MinimumManaDriverVersion
+    Log-Output "START: $scriptName Mode=$Mode on $windowsRoot ($($assessment.productName) build $($assessment.currentBuild))"
     ForEach ($warning in $assessment.readWarnings) { Log-Warning $warning }
     $version = $assessment.manaDriverVersion
     Log-Output "Installed MANA driver: status $($version.status), version $($version.evaluatedVersion) ($($version.evidenceSource)); policy $($version.policySource)."
@@ -204,6 +239,17 @@ catch {
     Log-Error "$scriptName failed: $($_.Exception.Message)"
 }
 finally {
+    # Leave every disk exactly as attached, and flush helper logs, before the evidence line.
+    if (Get-Command Restore-Disk-Partitions-v3 -ErrorAction SilentlyContinue) {
+        $notRestored = @(Restore-Disk-Partitions-v3)
+        if ($notRestored.Count) {
+            $status = $STATUS_ERROR
+            $report.outcome = 'Failed'
+            $report.diskNotRestored = $notRestored
+            Log-Error "Disk $($notRestored -join ', ') could not be returned to offline and writable. Before running a repair script, run diskpart: select disk <n>, offline disk, attributes disk clear readonly."
+        }
+    }
+    if (Get-Command Write-OfflineRepairLog -ErrorAction SilentlyContinue) { Write-OfflineRepairLog }
     Log-Output "[MANA-UPDATE-JSON] $($report | ConvertTo-Json -Depth 8 -Compress)"
 }
 return $status
