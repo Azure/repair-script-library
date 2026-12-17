@@ -208,6 +208,11 @@
 		"id": "win-fix-mana-driver",
 		"path": "src/windows/win-fix-mana-driver.ps1",
 		"description": "Repairs the MANA (Microsoft Azure Network Adapter) driver on an offline Windows OS disk: sets a disabled MANA driver service back to demand start, and adds the repair VM's signed MANA driver packages to the offline image with DISM when the driver is missing, and flags MANA devices Windows has already seen for reinstall so the driver is installed at the next boot. Mode=Report (default) makes no changes; Mode=Repair backs up, applies and verifies; Mode=Rollback undoes a repair using its manifest (BackupFile=<path>). Synthetic network driver (netvsc) problems are reported but not changed. NOTE: use option --run-on-repair."
+			},
+			{
+				"id": "win-update-mana-driver",
+				"path": "src/windows/win-update-mana-driver.ps1",
+				"description": "Plans an opt-in update of an installed MANA (Microsoft Azure Network Adapter) driver that is outdated or known-bad under an approved version policy, on an offline Windows OS disk, using the repair VM's own signed MANA driver (from the latest gallery image) as the only source. Reports the installed version status, the repair VM's MANA packages and their signatures, and either the planned update or every reason it is blocked: no shipped version policy, a version that is not evaluated or unknown, a repair VM driver that is known-bad, below the minimum or not newer than every installed driver, or no complete, validly signed repair VM package matching each MANA device. A missing driver is win-fix-mana-driver's job. Mode=Report (default) makes no changes; Mode=Update (with ConfirmUpdate=true) is refused in this version until the version policy is approved. NOTE: use option --run-on-repair."
 	},
 	{
 		"id": "linux-fix-mana-driver",
