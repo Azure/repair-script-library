@@ -12,11 +12,14 @@
 #     1. The installed version must be evaluated by win-detect-mana-readiness's version status (ManaReadiness.ps1)
 #        as outdated or known-bad. not-installed is win-fix-mana-driver's job; not-evaluated (no policy), unknown
 #        and compatible are never changed.
-#     2. An approved update policy ($ManaDriverUpdatePolicy) must name the versions an update may install. It is
-#        empty until the MANA and Networking SMEs approve one, so every update is refused today. "Newest" is never
-#        assumed to be safe.
-#     3. The target version (TargetVersion, or else the highest approved version) must be approved, at or above the
-#        minimum, not known-bad (even when approved), and newer than every installed VF bus and Ethernet driver.
+#     2. The shipped MANA driver version policy ($ManaDriverVersionPolicy in ManaReadiness.ps1: the minimum version
+#        and the known-bad versions) must not be empty. It is empty until the inventory owned with the MANA PM is
+#        approved, so every update is refused today. An operator MinimumManaDriverVersion alone never authorizes one.
+#     3. The repair VM is the only source (decision with the VM Repair PM, 2026-12-17): new MANA driver versions
+#        reach the Azure gallery images first, and az vm repair create builds the Windows repair VM from the latest
+#        WS2022 gallery image, so the target is the repair VM's own driver version (one version for every Windows
+#        release). It must be at or above the minimum, not known-bad, and newer than every installed VF bus and
+#        Ethernet driver. TargetVersion only pins which repair VM version to use.
 #     4. The repair VM must hold a complete MANA bus and Net-class Ethernet package at exactly the target version,
 #        each with a catalog whose Authenticode signature is valid, matching each seen device's own
 #        HardwareID/CompatibleIDs.
@@ -38,7 +41,8 @@
 #   Optional drive letter selecting one offline Windows installation, for example F or F:.
 #
 # .PARAMETER TargetVersion
-#   Optional approved version to plan for, for example 2.1.0.10. Defaults to the highest approved version.
+#   Optional repair VM driver version to plan for, for example 2.1.0.10. Defaults to the highest version for which
+#   the repair VM holds both a bus and an Ethernet package.
 #
 # .PARAMETER MinimumManaDriverVersion
 #   Optional minimum for this run, passed to the version status (as in win-detect-mana-readiness).
@@ -66,13 +70,6 @@ Param(
 
 $scriptName = 'win-update-mana-driver'
 
-# Versions an update may install. Empty until approved by the MANA and Networking SMEs (ADO 41141291), so every
-# update is refused. Four dotted numbers, as in the INF DriverVer.
-$ManaDriverUpdatePolicy = [pscustomobject]@{
-    source           = ''
-    approvedVersions = @()
-}
-
 function Get-ManaPackageSignature {
     # 'Valid' when every catalog (.cat) in the package directory has a valid Authenticode signature; otherwise the
     # first other status, or 'NoCatalog'. Read-only.
@@ -95,7 +92,6 @@ function Get-ManaDriverUpdatePlan {
         [Parameter(Mandatory = $true)]$Assessment,
         [Parameter(Mandatory = $true)]$VersionStatus,
         [AllowEmptyCollection()][object[]]$RepairVmPackages = @(),
-        $UpdatePolicy = $ManaDriverUpdatePolicy,
         $VersionPolicy = $ManaDriverVersionPolicy,
         [string]$TargetVersion = ''
     )
@@ -106,7 +102,7 @@ function Get-ManaDriverUpdatePlan {
         'outdated' { }
         'known-bad' { }
         'not-installed' { $plan.blockers += 'no MANA driver is installed: use win-fix-mana-driver to add one' }
-        'not-evaluated' { $plan.blockers += 'no approved MANA driver version policy, so the installed version is not evaluated (ADO 41141289)' }
+        'not-evaluated' { $plan.blockers += 'the installed version is not evaluated: there is no version policy or minimum to compare it with (ADO 41141289)' }
         default { $plan.blockers += "the installed MANA driver version is unknown ($($VersionStatus.reason)); it is never changed" }
     }
     if (@('outdated', 'known-bad') -contains "$($VersionStatus.status)" -and "$($VersionStatus.evidenceSource)" -ne 'installed') {
@@ -116,22 +112,32 @@ function Get-ManaDriverUpdatePlan {
         $plan.blockers += "the installation is not READY ($(@(@($Assessment.problems) + @($Assessment.unknowns)) -join '; ')): run win-fix-mana-driver first"
     }
 
-    $approved = @($UpdatePolicy.approvedVersions | Where-Object { $_ } | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$_" } | Where-Object { $_ } | Sort-Object -Descending -Unique)
-    if (-not $approved.Count) {
-        $plan.blockers += 'no approved update version: the update policy is empty until the MANA and Networking SMEs approve one (ADO 41141291)'
+    $knownBad = @($VersionPolicy.knownBad | Where-Object { $_ } | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$_" } | Where-Object { $_ })
+    if (-not "$($VersionPolicy.minimumVersion)" -and -not $knownBad.Count) {
+        $plan.blockers += 'no approved MANA driver version policy (minimum and known-bad versions) is shipped yet; an operator minimum alone never authorizes an update (ADO 41141291)'
+    }
+
+    # The target is the repair VM's own driver: the highest version for which it holds both a complete bus and a
+    # complete Net-class Ethernet package, or TargetVersion when the operator pins one.
+    $ids = Get-ManaFunctionId
+    $sourceVersions = @(ForEach ($function in @(@($ids.vfBus, ''), @($ids.ethernet, 'Net'))) {
+            , @($RepairVmPackages | Where-Object { $_.payload -eq 'complete' -and (Test-ManaPackageCoverage -Packages @($_) -Id $function[0] -Class $function[1]) } |
+                    ForEach-Object { ConvertTo-ManaDriverVersion -Text "$($_.driverVer)" } | Where-Object { $_ } | Sort-Object -Unique)
+        })
+    $common = @($sourceVersions[0] | Where-Object { $sourceVersions[1] -contains $_ } | Sort-Object -Descending)
+    if ($TargetVersion) { $target = ConvertTo-ManaDriverVersion -Text $TargetVersion }
+    elseif ($common.Count) { $target = $common[0] }
+    else {
+        $plan.blockers += 'the repair VM has no complete MANA bus and Ethernet packages at the same version, so there is no driver to install: create the repair VM from the latest gallery image'
         return [pscustomobject]$plan
     }
-    $target = $(if ($TargetVersion) { ConvertTo-ManaDriverVersion -Text $TargetVersion } else { $approved[0] })
     $plan.targetVersion = "$target"
-    if ($approved -notcontains $target) { $plan.blockers += "target version $target is not an approved update version" }
-    $knownBad = @($VersionPolicy.knownBad | Where-Object { $_ } | ForEach-Object { ConvertTo-ManaDriverVersion -Text "$_" } | Where-Object { $_ })
-    if ($knownBad -contains $target) { $plan.blockers += "target version $target is a known-bad MANA driver version, even though it is approved" }
+    if ($knownBad -contains $target) { $plan.blockers += "target version $target is a known-bad MANA driver version" }
     $minimum = $(if ($VersionStatus.minimumVersion) { ConvertTo-ManaDriverVersion -Text "$($VersionStatus.minimumVersion)" })
     if ($minimum -and $target -lt $minimum) { $plan.blockers += "target version $target is below the minimum $minimum" }
 
     # The VF bus and Ethernet devices, installed or seen: every one must move to a newer version, and every one must
     # be covered by the source package through its own HardwareID/CompatibleIDs.
-    $ids = Get-ManaFunctionId
     $functionOf = {
         Param([string]$Path)
         $parts = $Path -split '\\'
