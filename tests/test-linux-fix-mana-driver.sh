@@ -1,5 +1,6 @@
 #!/bin/bash
-# Fixture tests for src/linux/linux-fix-mana-driver.sh. Run as root on Linux (or WSL) from the repository root:
+# Fixture tests for src/linux/linux-fix-mana-driver.sh. From the repository root on Linux (or WSL):
+#   bash ./tests/test-linux-fix-mana-driver.sh --unit-only .
 #   sudo bash ./tests/test-linux-fix-mana-driver.sh .
 # Part 1 exercises the script's pure functions (plan, file transforms, manifest checks). Part 2 builds real
 # partitioned disk images, attaches them as loop devices and runs the unmodified script end to end through its
@@ -7,28 +8,28 @@
 # refusals. The initramfs rebuild runs in a real chroot against a small /bin/sh and stand-in update-initramfs,
 # dracut, lsinitramfs and lsinitrd copied onto each image. Requires losetup, sfdisk and mkfs.ext4.
 set -u
+unit_only=0
+case "${1:-}" in
+    --unit-only) unit_only=1; shift ;;
+esac
+if [ "$#" -gt 1 ] || [[ "${1:-}" == --* ]]; then
+    echo "Usage: $0 [--unit-only] [repository]" >&2
+    exit 2
+fi
+if [ "$unit_only" -eq 0 ] && [ "$EUID" -ne 0 ]; then
+    echo 'Loop-device tests require root; use --unit-only to run without root.' >&2
+    exit 2
+fi
 SOURCE_REPO=${1:-.}
-WORK=$(mktemp -d /tmp/mana-fix-fixtures.XXXXXX)
-mkdir -p "$WORK/repo"
-cp -r "$SOURCE_REPO/src" "$WORK/repo/"
-find "$WORK/repo/src/linux" -name '*.sh' -exec sed -i 's/\r$//' {} +
+WORK=$(mktemp -d /tmp/mana-fix-fixtures.XXXXXX) || exit 2
+trap 'rm -rf -- "$WORK"' EXIT
+mkdir -p "$WORK/repo" || exit 2
+cp -r -- "$SOURCE_REPO/src" "$WORK/repo/" || exit 2
+find "$WORK/repo/src/linux" -name '*.sh' -exec sed -i 's/\r$//' {} + || exit 2
 cd "$WORK/repo" || exit 2
 SCRIPT=src/linux/linux-fix-mana-driver.sh
 pass=0
 fail=0
-STATE_BEFORE=$(ls -d /var/lib/azure-vm-repair/mana-repair-* 2>/dev/null || true)
-
-cleanup_fixtures() {
-    local d
-    for d in $(ls -d /var/lib/azure-vm-repair/mana-repair-* 2>/dev/null || true); do
-        printf '%s\n' "$STATE_BEFORE" | grep -qxF "$d" || rm -rf "$d"
-    done
-    rmdir /var/lib/azure-vm-repair 2>/dev/null || true
-    # Literal prefix matches: $WORK comes from mktemp and its '.' must not act as a regex wildcard.
-    for m in $(findmnt -rn -o TARGET | awk -v w="$WORK/" 'index($0, w) == 1 || index($0, "/tmp/mana-fix-root-") == 1' | sort -r); do umount "$m" 2>/dev/null; done
-    for l in $(losetup -a 2>/dev/null | grep -F "($WORK/" | cut -d: -f1); do losetup -d "$l" 2>/dev/null; done
-}
-trap cleanup_fixtures EXIT
 
 check() {   # $1=name $2=condition result (0 ok) $3=detail
     if [ "$2" -eq 0 ]; then pass=$((pass + 1)); else echo "FAIL $1: $3"; fail=$((fail + 1)); fi
@@ -355,9 +356,29 @@ pass=$((pass + up)); fail=$((fail + uf))
 [ "$up" -gt 0 ] || { echo "FAIL unit tests did not run:"; tail -n 20 "$WORK/unit.log"; }
 echo "Part 1: $up passed, $uf failed"
 
+if [ "$unit_only" -eq 1 ]; then
+    echo 'Skipping loop-device tests (--unit-only).'
+    [ "$up" -gt 0 ] && [ "$uf" -eq 0 ]
+    exit $?
+fi
+
 # ============================================================================================================
 # Part 2: end to end on loop devices
 # ============================================================================================================
+STATE_BEFORE=$(ls -d /var/lib/azure-vm-repair/mana-repair-* 2>/dev/null || true)
+
+cleanup_fixtures() {
+    local d
+    for d in $(ls -d /var/lib/azure-vm-repair/mana-repair-* 2>/dev/null || true); do
+        printf '%s\n' "$STATE_BEFORE" | grep -qxF "$d" || rm -rf "$d"
+    done
+    rmdir /var/lib/azure-vm-repair 2>/dev/null || true
+    # Literal prefix matches: $WORK comes from mktemp and its '.' must not act as a regex wildcard.
+    for m in $(findmnt -rn -o TARGET | awk -v w="$WORK/" 'index($0, w) == 1 || index($0, "/tmp/mana-fix-root-") == 1' | sort -r); do umount "$m" 2>/dev/null; done
+    for l in $(losetup -a 2>/dev/null | grep -F "($WORK/" | cut -d: -f1); do losetup -d "$l" 2>/dev/null; done
+}
+trap cleanup_fixtures EXIT
+
 KV=6.8.0-1041-azure
 
 copy_with_libs() {   # $1=root $2=binary
